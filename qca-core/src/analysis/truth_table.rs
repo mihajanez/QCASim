@@ -103,7 +103,10 @@ fn generate_clock_regions(
 /// case the caller should show every detected cycle as its own row rather
 /// than silently guessing.
 fn combination_grouping(design: &QCADesign) -> Option<(usize, usize)> {
-    let model_id = design.simulation_settings.selected_simulation_model_id.as_ref()?;
+    let model_id = design
+        .simulation_settings
+        .selected_simulation_model_id
+        .as_ref()?;
     let clock_generator_settings = &design
         .simulation_settings
         .simulation_model_settings
@@ -111,18 +114,15 @@ fn combination_grouping(design: &QCADesign) -> Option<(usize, usize)> {
         .clock_generator_settings;
     let num_cycles = clock_generator_settings.get("num_cycles")?.as_u64()? as usize;
 
-    let polarization_n = design
-        .layers
-        .first()
-        .and_then(|layer| design.cell_architectures.get(&layer.cell_architecture_id))?
-        .dot_count as usize
-        / 4;
+    design.polarization_count()?;
 
+    // Each input takes the values of the design's logic modality (every
+    // state of the cell for designs without one), see prepare_simulation.
     let num_combinations = if design.simulation_settings.use_custom_input_sequence {
         design.simulation_settings.custom_input_sequence.len()
     } else {
         let num_inputs = crate::simulation::get_num_inputs(&design.layers);
-        (polarization_n * 2).pow(num_inputs as u32)
+        design.num_input_states().pow(num_inputs as u32)
     };
 
     Some((num_combinations, num_cycles.max(1)))
@@ -219,6 +219,10 @@ pub fn generate_truth_table(
     clean_clock_regions(&mut clock_regions);
 
     let grouping = combination_grouping(design);
+    // Designs that select a logic modality get their cell states read in it
+    // (ternary: D is shown as C, binary: C and D are not a value); older
+    // designs keep the raw states.
+    let modality = design.simulation_settings.logic_modality;
 
     let entries = cells
         .iter()
@@ -252,13 +256,17 @@ pub fn generate_truth_table(
                 .iter()
                 .skip(clock_skip_cycles)
                 .map(|clock_region| {
-                    generate_logical_value(
+                    let value = generate_logical_value(
                         cell_data.data.as_slice(),
                         clock_region,
                         polarization_count,
                         logical_threshold,
                         value_threshold,
-                    )
+                    );
+                    match modality {
+                        Some(modality) => modality.normalize(value),
+                        None => value,
+                    }
                 })
                 .collect();
 
@@ -280,7 +288,8 @@ pub fn generate_truth_table(
                 }
                 None => region_values,
             };
-            while grouping.is_some_and(|(num_combinations, _)| logical_data.len() < num_combinations)
+            while grouping
+                .is_some_and(|(num_combinations, _)| logical_data.len() < num_combinations)
             {
                 logical_data.push(None);
             }

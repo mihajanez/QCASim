@@ -125,10 +125,12 @@ impl QCACellInternal {
     ) -> Point3<f64> {
         let x = cell_architecture.dot_positions[dot_index][0];
         let y = cell_architecture.dot_positions[dot_index][1];
+        // The designer sets the rotation in degrees.
+        let angle = cell.rotation.to_radians();
 
         Point3::new(
-            cell.position[0] + x * cell.rotation.cos() - y * cell.rotation.sin(),
-            cell.position[1] + y * cell.rotation.cos() + x * cell.rotation.sin(),
+            cell.position[0] + x * angle.cos() - y * angle.sin(),
+            cell.position[1] + y * angle.cos() + x * angle.sin(),
             layer.z_position,
         )
     }

@@ -2,12 +2,14 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Build and Test](https://github.com/mihajanez/QCASim/actions/workflows/build-test.yml/badge.svg)](https://github.com/mihajanez/QCASim/actions/workflows/build-test.yml)
 
-QCASim is the simulation core and command-line tool of the QCAForge framework for binary and ternary quantum-dot cellular automata (QCA). It consists of the library **QCACore** (`qca-core`), which implements the data model, the open file formats, the simulation models and the robustness engine, and the command-line tool **QCASim** (`qca-sim`) for scripted, reproducible and large-scale simulation studies. The desktop application [QCAForge](https://github.com/mihajanez/QCAForge) uses the same library.
+QCASim is the simulation core and command-line tool of the QCAForge framework for binary, ternary and quaternary quantum-dot cellular automata (QCA). It consists of the library **QCACore** (`qca-core`), which implements the data model, the open file formats, the simulation models and the robustness engine, and the command-line tool **QCASim** (`qca-sim`) for scripted, reproducible and large-scale simulation studies. The desktop application [QCAForge](https://github.com/mihajanez/QCAForge) uses the same library.
 
 ## Features
 
 - **Simulation models**: the bistable approximation (binary cells, with a heuristic extension for eight-dot cells) and the quantum-mechanical ICHA model (intercellular Hartree approximation) for cells with any number of dots and electrons; the ICHA cell update order is selectable (sequential, reverse, random or simultaneous). Further models are added through a common model interface.
+- **Logic modality**: binary, ternary or quaternary logic per design. Eight-dot cells have four states (A, B, C, D); ternary logic treats the two zero states C and D as one value, quaternary logic keeps them apart, binary logic uses A and B only. The modality decides which input values are enumerated, how truth tables are read and how they are scored.
 - **File formats**: `.qcd` (QCA design: layout, cell architectures and all simulation settings) and `.qcs` (self-contained simulation results with metadata)
+- **QCADesigner interoperability**: `qca-sim convert` reads and writes QCADesigner and QCADesigner-E design files (`.qca`, binary four-dot cells), so the same layout can be simulated in both tools
 - **Truth tables**: logic states of the input and output cells per input combination, with clock, logical and value thresholds and per-cell clock delays
 - **Robustness sweeps**: `qca-sim robustness` sweeps one or two exported geometry, model or clock parameters, simulates all variants in parallel and scores them against the expected behaviour; sweeps can be split into slices for HPC job arrays, checkpointed and merged
 - **HPC workflow**: Slurm scripts and a guide for the FRIDA cluster (UL FRI) in [`hpc/frida`](hpc/frida/README.md)
@@ -37,6 +39,24 @@ qca-sim sim examples/line.qcd
 qca-sim truth examples/line.qcs
 ```
 
+### Convert QCADesigner designs
+
+```bash
+# QCADesigner / QCADesigner-E (.qca) -> QCAForge (.qcd)
+qca-sim convert adder.qca -o adder.qcd
+# QCAForge (.qcd, four-dot cells only) -> QCADesigner (.qca)
+qca-sim convert adder.qcd -o adder.qca
+# set the logic modality of a design (binary, ternary or quaternary)
+qca-sim convert majority.qcd -o majority-quaternary.qcd --modality quaternary
+```
+
+Imported designs keep the exact dot positions and dot order of QCADesigner's
+cells (so polarizations read the same in both tools), get one layer per
+QCADesigner cell layer, 11.5 nm apart (QCADesigner's default layer
+separation), binary logic and the ICHA model (the bistable model is set to
+QCADesigner's radius of effect, 65 nm). Crossover and vertical cell modes are
+imported as normal cells.
+
 ### Robustness sweeps
 
 ```bash
@@ -65,6 +85,12 @@ Use the Jupyter notebook `scripts/analysis.ipynb` for interactive analysis of si
 
 - **`.qcd`**: QCA design files containing circuit layout, cell positions, and simulation parameters
 - **`.qcs`**: QCA simulation files containing simulation results and metadata
+- **`.qca`**: QCADesigner / QCADesigner-E design files (import and export, binary cells)
+
+A design's `simulation_settings.logic_modality` (`"binary"`, `"ternary"` or
+`"quaternary"`) is optional; designs without it keep their original
+behaviour (every state of the cell is an input value, binary or ternary
+scoring).
 
 ## Project Structure
 

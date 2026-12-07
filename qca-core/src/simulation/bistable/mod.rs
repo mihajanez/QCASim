@@ -140,29 +140,37 @@ impl BistableModel {
         }
     }
 
-    fn cell_distance(cell_a: &QCACell, cell_b: &QCACell) -> f64 {
+    /// Distance between two cell centres, including the height difference
+    /// of their layers (`z_a`, `z_b`), so that stacked layers (multilayer
+    /// crossings, vias) interact across the layer separation.
+    fn cell_distance(cell_a: &QCACell, z_a: f64, cell_b: &QCACell, z_b: f64) -> f64 {
         ((cell_a.position[0] - cell_b.position[0]).powf(2.0)
-            + (cell_a.position[1] - cell_b.position[1]).powf(2.0))
+            + (cell_a.position[1] - cell_b.position[1]).powf(2.0)
+            + (z_a - z_b).powf(2.0))
         .sqrt()
     }
 
-    // Position of a single dot of `cell`, in the same 2D coordinate space as
-    // `cell.position`, accounting for the cell's rotation and the dot layout
-    // of its architecture.
+    // Position of a single dot of `cell` on a layer at height `z`, in the
+    // same coordinate space as `cell.position`, accounting for the cell's
+    // rotation (in degrees, as the designer sets it) and the dot layout of
+    // its architecture.
     fn get_dot_position(
         dot_index: usize,
         cell: &QCACell,
         architecture: &QCACellArchitecture,
-    ) -> [f64; 2] {
+        z: f64,
+    ) -> [f64; 3] {
         let [x, y] = architecture.dot_positions[dot_index];
+        let angle = cell.rotation.to_radians();
         [
-            cell.position[0] + x * cell.rotation.cos() - y * cell.rotation.sin(),
-            cell.position[1] + y * cell.rotation.cos() + x * cell.rotation.sin(),
+            cell.position[0] + x * angle.cos() - y * angle.sin(),
+            cell.position[1] + y * angle.cos() + x * angle.sin(),
+            z,
         ]
     }
 
-    fn dot_distance(a: &[f64; 2], b: &[f64; 2]) -> f64 {
-        ((a[0] - b[0]).powf(2.0) + (a[1] - b[1]).powf(2.0)).sqrt()
+    fn dot_distance(a: &[f64; 3], b: &[f64; 3]) -> f64 {
+        ((a[0] - b[0]).powf(2.0) + (a[1] - b[1]).powf(2.0) + (a[2] - b[2]).powf(2.0)).sqrt()
     }
 
     /// Kink energy, in meV, between polarization component `component_a` of
@@ -191,10 +199,10 @@ impl BistableModel {
     /// weak cross-component neighbors settle on a spurious, input-independent
     /// polarization instead of tracking their actual neighbors.
     fn determine_kink_energy(
-        cell_a: &QCACell,
+        (cell_a, z_a): (&QCACell, f64),
         arch_a: &QCACellArchitecture,
         component_a: usize,
-        cell_b: &QCACell,
+        (cell_b, z_b): (&QCACell, f64),
         arch_b: &QCACellArchitecture,
         component_b: usize,
         permitivity: f64,
@@ -228,14 +236,14 @@ impl BistableModel {
                 if dipole_a == 0.0 {
                     continue;
                 }
-                let pos_a = Self::get_dot_position(i, cell_a, arch_a);
+                let pos_a = Self::get_dot_position(i, cell_a, arch_a, z_a);
 
                 for j in 0..n_b {
                     let dipole_b = occ_b_pos[j] - occ_b_neg[j];
                     if dipole_b == 0.0 {
                         continue;
                     }
-                    let pos_b = Self::get_dot_position(j, cell_b, arch_b);
+                    let pos_b = Self::get_dot_position(j, cell_b, arch_b, z_b);
                     let dist = 1e-9 * Self::dot_distance(&pos_a, &pos_b);
 
                     // Coulomb energy in raw joules is dipole_a * dipole_b *
@@ -526,12 +534,16 @@ impl SimulationModelTrait for BistableModel {
         let mut neighborhood_map: BTreeMap<QCACellIndex, Vec<BistableNeighbor>> = BTreeMap::new();
 
         all_cells_iter.clone().for_each(|(index_i, cell_i)| {
-            let arch_i = &self.cell_architectures_map
-                [&self.layer_map[&index_i.layer].cell_architecture_id];
+            let arch_i =
+                &self.cell_architectures_map[&self.layer_map[&index_i.layer].cell_architecture_id];
             let num_components_i = arch_i.dot_count as usize / 4;
+            let z_i = self.layer_map[&index_i.layer].z_position;
 
             all_cells_iter.clone().for_each(|(index_j, cell_j)| {
-                if index_i == index_j || BistableModel::cell_distance(cell_i, cell_j) > radius {
+                let z_j = self.layer_map[&index_j.layer].z_position;
+                if index_i == index_j
+                    || BistableModel::cell_distance(cell_i, z_i, cell_j, z_j) > radius
+                {
                     return;
                 }
 
@@ -544,7 +556,13 @@ impl SimulationModelTrait for BistableModel {
                         (0..num_components_j)
                             .map(|l| {
                                 BistableModel::determine_kink_energy(
-                                    cell_i, arch_i, k, cell_j, arch_j, l, permitivity,
+                                    (cell_i, z_i),
+                                    arch_i,
+                                    k,
+                                    (cell_j, z_j),
+                                    arch_j,
+                                    l,
+                                    permitivity,
                                 )
                             })
                             .collect()

@@ -16,6 +16,7 @@
 use crate::analysis::truth_table::generate_truth_table;
 use crate::design::file::QCADesign;
 use crate::objects::cell::{CellType, QCACellIndex};
+use crate::objects::modality::LogicModality;
 use crate::simulation::file::{write_to_file, QCASimulationData};
 use crate::simulation::models::{create_sim_model, prepare_simulation};
 use crate::simulation::settings::{InputDescriptor, OptionsEntry};
@@ -347,7 +348,8 @@ pub enum ExpectedBehavior {
     TernaryFlipflop,
 }
 
-/// `analyze_truth.py`'s `_equivariance`: states C and D are treated alike.
+/// `analyze_truth.py`'s `_equivariance`: in ternary logic the states C and D
+/// are the same value.
 fn equivalent(value: char) -> char {
     if value == 'D' {
         'C'
@@ -357,18 +359,47 @@ fn equivalent(value: char) -> char {
 }
 
 fn same_state(a: Option<char>, b: Option<char>) -> bool {
-    matches!((a, b), (Some(a), Some(b)) if equivalent(a) == equivalent(b))
+    LogicModality::Ternary.same_state(a, b)
 }
 
-fn expected_majority(x: char, y: char, z: char) -> char {
-    // Tri-state majority from analyze_truth.py: any two equal inputs win,
-    // three distinct inputs give C.
+/// Polarization vector (P1, P2) of a logic value: A = (-1, 0), B = (+1, 0),
+/// C = (0, +1), D = (0, -1).
+fn state_vector(value: char) -> (i32, i32) {
+    match value {
+        'A' => (-1, 0),
+        'B' => (1, 0),
+        'C' => (0, 1),
+        'D' => (0, -1),
+        _ => (0, 0),
+    }
+}
+
+/// Majority of three logic values: two equal inputs win. Three different
+/// inputs give C (logic 0) in ternary logic, as in analyze_truth.py; in
+/// quaternary logic the dominant component of the summed polarization
+/// vectors decides (e.g. A, B, C gives C and A, C, D gives A).
+fn expected_majority_in(modality: LogicModality, x: char, y: char, z: char) -> Option<char> {
     if x == y || x == z {
-        x
-    } else if y == z {
-        y
-    } else {
-        'C'
+        return Some(x);
+    }
+    if y == z {
+        return Some(y);
+    }
+    match modality {
+        LogicModality::Quaternary => {
+            let (p1, p2) = [x, y, z]
+                .iter()
+                .map(|v| state_vector(*v))
+                .fold((0, 0), |(a, b), (c, d)| (a + c, b + d));
+            if p1.abs() > p2.abs() {
+                Some(if p1 > 0 { 'B' } else { 'A' })
+            } else if p2.abs() > p1.abs() {
+                Some(if p2 > 0 { 'C' } else { 'D' })
+            } else {
+                None
+            }
+        }
+        _ => Some('C'),
     }
 }
 
@@ -410,9 +441,40 @@ impl ExpectedBehavior {
         ))
     }
 
-    /// Accuracy of a single truth table row, as in `analyze_truth.py`.
+    /// Logic modalities the comparison is defined for.
+    pub fn supported_modalities(&self) -> &'static [LogicModality] {
+        match self {
+            ExpectedBehavior::Flipflop1 | ExpectedBehavior::TernaryFlipflop => {
+                &[LogicModality::Ternary]
+            }
+            _ => &LogicModality::ALL,
+        }
+    }
+
+    /// Checks that the comparison is defined for the design's logic modality.
+    fn validate_modality(&self, modality: LogicModality) -> Result<(), String> {
+        if self.supported_modalities().contains(&modality) {
+            Ok(())
+        } else {
+            Err(format!(
+                "The selected expected behaviour is defined for ternary logic, but the design uses {} logic; compare against the nominal design instead",
+                modality
+            ))
+        }
+    }
+
+    /// Accuracy of a single truth table row in ternary logic, as in
+    /// `analyze_truth.py`.
+    #[cfg(test)]
     fn row_accuracy(&self, row: &[Option<char>]) -> f64 {
+        self.row_accuracy_in(LogicModality::Ternary, row)
+    }
+
+    /// Accuracy of a single truth table row in the given logic modality.
+    fn row_accuracy_in(&self, modality: LogicModality, row: &[Option<char>]) -> f64 {
         let score = |ok: bool| if ok { 1.0 } else { 0.0 };
+        let value = |v: Option<char>| modality.normalize(v);
+        let same = |a: Option<char>, b: Option<char>| modality.same_state(a, b);
         match self {
             ExpectedBehavior::Reference => unreachable!("reference rows are scored separately"),
             ExpectedBehavior::Wire => {
@@ -420,28 +482,33 @@ impl ExpectedBehavior {
                     return 1.0;
                 }
                 let outputs = &row[1..];
-                outputs.iter().filter(|v| same_state(row[0], **v)).count() as f64
-                    / outputs.len() as f64
+                outputs.iter().filter(|v| same(row[0], **v)).count() as f64 / outputs.len() as f64
             }
             ExpectedBehavior::Inverter => {
-                let expected = match row[0].map(equivalent) {
+                // A and B swap; ternary logic keeps 0, quaternary logic swaps
+                // the two zero orientations C and D (as an inverter does).
+                let expected = match value(row[0]) {
                     Some('A') => 'B',
                     Some('B') => 'A',
+                    Some('C') if modality == LogicModality::Quaternary => 'D',
+                    Some('D') => 'C',
                     Some('C') => 'C',
                     _ => return 0.0,
                 };
-                score(same_state(Some(expected), row[row.len() - 1]))
+                score(same(Some(expected), row[row.len() - 1]))
             }
             ExpectedBehavior::Majority => match row {
-                [Some(x), Some(y), Some(z), Some(r)] => score(
-                    expected_majority(equivalent(*x), equivalent(*y), equivalent(*z))
-                        == equivalent(*r),
-                ),
+                [x, y, z, r] => match (value(*x), value(*y), value(*z)) {
+                    (Some(x), Some(y), Some(z)) => {
+                        score(same(expected_majority_in(modality, x, y, z), *r))
+                    }
+                    _ => 0.0,
+                },
                 _ => 0.0,
             },
             ExpectedBehavior::MemoryCell => match row {
                 // The memory cell's output follows W; undefined inputs are ignored.
-                [Some(_), Some(w), q] => score(same_state(Some(*w), *q)),
+                [Some(_), Some(w), q] => score(same(Some(*w), *q)),
                 _ => 1.0,
             },
             ExpectedBehavior::Flipflop1 => match row {
@@ -494,8 +561,28 @@ fn ternary_flipflop_accuracy(row: &[Option<char>], previous: Option<char>) -> f6
     }
 }
 
-/// Returns the table accuracy (mean row accuracy) and every row's accuracy.
+/// Returns the table accuracy (mean row accuracy) and every row's accuracy,
+/// scored in ternary logic.
+#[cfg(test)]
 fn score_table(
+    behavior: ExpectedBehavior,
+    table: &TruthTableData,
+    reference: Option<&TruthTableData>,
+    output_columns: &[bool],
+) -> (f64, Vec<f64>) {
+    score_table_in(
+        LogicModality::Ternary,
+        behavior,
+        table,
+        reference,
+        output_columns,
+    )
+}
+
+/// Returns the table accuracy (mean row accuracy) and every row's accuracy,
+/// scored in the given logic modality.
+fn score_table_in(
+    modality: LogicModality,
     behavior: ExpectedBehavior,
     table: &TruthTableData,
     reference: Option<&TruthTableData>,
@@ -524,10 +611,16 @@ fn score_table(
                 let (matched, counted) = reference_row
                     .iter()
                     .enumerate()
-                    .filter(|(j, value)| output_columns.get(*j) == Some(&true) && value.is_some())
+                    .filter(|(j, value)| {
+                        output_columns.get(*j) == Some(&true)
+                            && modality.normalize(**value).is_some()
+                    })
                     .fold((0usize, 0usize), |(matched, counted), (j, value)| {
                         let actual = row.and_then(|row| row.get(j).copied().flatten());
-                        (matched + same_state(*value, actual) as usize, counted + 1)
+                        (
+                            matched + modality.same_state(*value, actual) as usize,
+                            counted + 1,
+                        )
                     });
                 if counted == 0 {
                     1.0
@@ -539,7 +632,7 @@ fn score_table(
         _ => table
             .rows
             .iter()
-            .map(|row| behavior.row_accuracy(row))
+            .map(|row| behavior.row_accuracy_in(modality, row))
             .collect(),
     };
     let accuracy = if row_scores.is_empty() {
@@ -770,6 +863,9 @@ pub struct RobustnessColumn {
 pub struct RobustnessResult {
     pub config: RobustnessConfig,
     pub model_id: String,
+    /// Logic modality the truth tables were read and scored in.
+    #[serde(default)]
+    pub logic_modality: Option<LogicModality>,
     pub nominal_x: f64,
     pub nominal_y: Option<f64>,
     pub columns: Vec<RobustnessColumn>,
@@ -994,7 +1090,8 @@ fn run_job(
             &context.delays,
             context.config.thresholds,
         );
-        let (accuracy, row_accuracy) = score_table(
+        let (accuracy, row_accuracy) = score_table_in(
+            context.nominal.logic_modality(),
             context.config.expected_behavior,
             &table,
             context.reference.as_ref(),
@@ -1079,6 +1176,9 @@ fn check_sweep(nominal: &QCADesign, config: &RobustnessConfig) -> Result<Checked
 
     let cells = stored_cells(nominal);
     config.expected_behavior.validate_columns(cells.len())?;
+    config
+        .expected_behavior
+        .validate_modality(nominal.logic_modality())?;
     let columns: Vec<RobustnessColumn> = cells
         .iter()
         .map(|(_, label, is_output)| RobustnessColumn {
@@ -1319,6 +1419,7 @@ pub fn run_sweep(
     Ok(RobustnessResult {
         config,
         model_id,
+        logic_modality: Some(nominal.logic_modality()),
         nominal_x,
         nominal_y,
         columns,
@@ -1414,6 +1515,10 @@ pub struct RobustnessRun {
     pub y: Option<AxisInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_behavior: Option<ExpectedBehavior>,
+    /// Logic modality the truth tables were read and scored in (missing in
+    /// runs made before modalities existed: binary or ternary logic).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logic_modality: Option<LogicModality>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<RobustnessConfig>,
     pub columns: Vec<RobustnessColumn>,
@@ -1448,6 +1553,7 @@ impl RobustnessRun {
                 .as_ref()
                 .map(|axis| AxisInfo::new(axis, result.nominal_y)),
             expected_behavior: Some(result.config.expected_behavior),
+            logic_modality: result.logic_modality,
             columns: result.columns,
             reference_truth_table: result.reference_truth_table,
             points: result.points,
@@ -1687,6 +1793,73 @@ mod tests {
             let r = vec![Some(flip), Some(g1), Some(q)];
             assert_eq!(flipflop.row_accuracy(&r), 1.0, "{:?}", r);
         }
+    }
+
+    #[test]
+    fn scoring_depends_on_the_logic_modality() {
+        let q = LogicModality::Quaternary;
+        let b = LogicModality::Binary;
+        // Quaternary logic keeps C and D apart; an inverter swaps them.
+        assert_eq!(ExpectedBehavior::Wire.row_accuracy_in(q, &row("CD")), 0.0);
+        assert_eq!(ExpectedBehavior::Wire.row_accuracy_in(q, &row("CC")), 1.0);
+        assert_eq!(
+            ExpectedBehavior::Inverter.row_accuracy_in(q, &row("CD")),
+            1.0
+        );
+        assert_eq!(
+            ExpectedBehavior::Inverter.row_accuracy_in(q, &row("CC")),
+            0.0
+        );
+        // Vector majority of three different values.
+        assert_eq!(
+            ExpectedBehavior::Majority.row_accuracy_in(q, &row("ABCC")),
+            1.0
+        );
+        assert_eq!(
+            ExpectedBehavior::Majority.row_accuracy_in(q, &row("ACDA")),
+            1.0
+        );
+        assert_eq!(
+            ExpectedBehavior::Majority.row_accuracy_in(q, &row("ACDC")),
+            0.0
+        );
+        // Binary logic: C and D are not a value.
+        assert_eq!(ExpectedBehavior::Wire.row_accuracy_in(b, &row("AC")), 0.0);
+        assert_eq!(
+            ExpectedBehavior::Majority.row_accuracy_in(b, &row("ABBB")),
+            1.0
+        );
+        // Ternary-only comparisons refuse other modalities.
+        assert!(ExpectedBehavior::TernaryFlipflop
+            .validate_modality(q)
+            .is_err());
+        assert!(ExpectedBehavior::TernaryFlipflop
+            .validate_modality(LogicModality::Ternary)
+            .is_ok());
+        assert!(ExpectedBehavior::Wire.validate_modality(b).is_ok());
+        // Reference rows compare C and D exactly in quaternary logic.
+        let reference = TruthTableData {
+            rows: vec![row("AC"), row("BD")],
+        };
+        let table = TruthTableData {
+            rows: vec![row("AD"), row("BD")],
+        };
+        let (quaternary, _) = score_table_in(
+            q,
+            ExpectedBehavior::Reference,
+            &table,
+            Some(&reference),
+            &[false, true],
+        );
+        let (ternary, _) = score_table_in(
+            LogicModality::Ternary,
+            ExpectedBehavior::Reference,
+            &table,
+            Some(&reference),
+            &[false, true],
+        );
+        assert_eq!(quaternary, 0.5);
+        assert_eq!(ternary, 1.0);
     }
 
     #[test]
