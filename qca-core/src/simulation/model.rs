@@ -44,12 +44,37 @@ pub trait SimulationModelSettingsTrait {
     }
 }
 
+/// Shape of the four clock signals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClockWaveform {
+    /// QCAForge's clock: in every period a raised-cosine switch phase, a hold
+    /// phase, a raised-cosine release phase and a relax phase of a quarter
+    /// period each.
+    QCAForge,
+    /// QCADesigner's clock: a cosine with twice the amplitude range, clipped to
+    /// [minimum, maximum] amplitude, so that each zone holds for about 40 % of
+    /// the period and switches within about 8 % of it.
+    QCADesigner,
+}
+
+impl ClockWaveform {
+    pub fn from_index(index: usize) -> Self {
+        match index {
+            1 => ClockWaveform::QCADesigner,
+            _ => ClockWaveform::QCAForge,
+        }
+    }
+}
+
 pub trait ClockGeneratorSettingsTrait {
     fn get_num_cycles(&self) -> usize;
     fn get_amplitude_min(&self) -> f64;
     fn get_amplitude_max(&self) -> f64;
     fn get_extra_periods(&self) -> usize;
     fn get_samples_per_input(&self) -> usize;
+    fn get_waveform(&self) -> ClockWaveform {
+        ClockWaveform::QCAForge
+    }
 }
 
 pub trait SimulationModelTrait: Sync + Send {

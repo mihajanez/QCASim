@@ -1,4 +1,5 @@
 use crate::objects::generator::{Generator, GeneratorConfig};
+use crate::simulation::model::ClockWaveform;
 use std::convert::TryInto;
 use std::f64::consts::PI;
 
@@ -13,6 +14,8 @@ pub struct ClockConfig {
     pub amplitude_min: f64,
     /// Maximum amplitude value
     pub amplitude_max: f64,
+    /// Shape of the clock signals
+    pub waveform: ClockWaveform,
 }
 
 impl GeneratorConfig for ClockConfig {}
@@ -47,8 +50,8 @@ impl Generator for ClockGenerator {
         // };
 
         let sample_fac = sample.rem_euclid(samples_per_cycle) as f64 / samples_per_cycle as f64;
-        Some(
-            (0..4)
+        let states: Vec<f64> = match self.config.waveform {
+            ClockWaveform::QCAForge => (0..4)
                 .map(|i| {
                     let mut clock = sample_fac - (i as f64 * 0.25);
                     clock = clock.rem_euclid(1.0);
@@ -63,13 +66,67 @@ impl Generator for ClockGenerator {
                     }
                 })
                 .map(|v| -((ampl_max - ampl_min) * (1.0 - v) + ampl_min))
-                .collect::<Vec<f64>>()
-                .try_into()
-                .unwrap(),
-        )
+                .collect(),
+            // QCADesigner (bistable_simulation.c, coherence_vector.c): the
+            // amplitude is (max - min) * 2 * cos(2 pi t / T - i pi / 2) +
+            // (max + min) / 2, clipped to [min, max]; zone i lags zone 0 by
+            // i quarter periods. It is the energy that the minimum amplitude
+            // (hold) and maximum amplitude (relax) of QCAForge's own
+            // waveform correspond to, so the same sign convention applies.
+            ClockWaveform::QCADesigner => (0..4)
+                .map(|i| {
+                    let angle = 2.0 * PI * sample_fac - PI * i as f64 / 2.0;
+                    let value =
+                        (ampl_max - ampl_min) * 2.0 * angle.cos() + (ampl_max + ampl_min) / 2.0;
+                    -value.clamp(ampl_min, ampl_max)
+                })
+                .collect(),
+        };
+        Some(states.try_into().unwrap())
     }
 
     fn num_samples(&self) -> usize {
         self.config.num_samples
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn clocks(waveform: ClockWaveform, sample: usize) -> [f64; 4] {
+        ClockGenerator::new(ClockConfig {
+            num_samples: 400,
+            num_cycles: 1,
+            amplitude_min: 0.2,
+            amplitude_max: 6.0,
+            waveform,
+        })
+        .generate(sample)
+        .unwrap()
+    }
+
+    #[test]
+    fn qcadesigner_waveform() {
+        // Zone 0 relaxes at the start of the period and holds in its middle;
+        // zone i lags zone 0 by i quarter periods.
+        assert_eq!(clocks(ClockWaveform::QCADesigner, 0)[0], -6.0);
+        assert_eq!(clocks(ClockWaveform::QCADesigner, 200)[0], -0.2);
+        assert_eq!(clocks(ClockWaveform::QCADesigner, 300)[1], -0.2);
+        assert_eq!(clocks(ClockWaveform::QCADesigner, 0)[2], -0.2);
+        // Halfway through the switch (a quarter period) the amplitude is
+        // halfway between minimum and maximum.
+        assert!((clocks(ClockWaveform::QCADesigner, 100)[0] + 3.1).abs() < 1e-9);
+        // The hold lasts from 0.29 to 0.71 of the period (|cos| >= 1/4).
+        assert_eq!(clocks(ClockWaveform::QCADesigner, 117)[0], -0.2);
+        assert!(clocks(ClockWaveform::QCADesigner, 112)[0] < -0.2);
+    }
+
+    #[test]
+    fn qcaforge_waveform() {
+        // Switch, hold, release and relax phases of a quarter period each.
+        assert_eq!(clocks(ClockWaveform::QCAForge, 0)[0], -6.0);
+        assert_eq!(clocks(ClockWaveform::QCAForge, 150)[0], -0.2);
+        assert_eq!(clocks(ClockWaveform::QCAForge, 350)[0], -6.0);
     }
 }

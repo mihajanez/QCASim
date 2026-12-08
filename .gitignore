@@ -4,3 +4,7 @@ scripts/*/
 .idea/
 examples original/
 *.bundle
+# QCADesigner validation: external sources, built tool and outputs
+validation/qcadesigner/QCADesigner-E/
+validation/qcadesigner/work/
+validation/qcadesigner/dump_sim

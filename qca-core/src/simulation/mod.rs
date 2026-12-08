@@ -92,6 +92,7 @@ fn run_simulation_internal(
             + (polarization_n as usize * clock_generator_settings.get_extra_periods()),
         amplitude_max: clock_generator_settings.get_amplitude_max(),
         amplitude_min: clock_generator_settings.get_amplitude_min(),
+        waveform: clock_generator_settings.get_waveform(),
     });
     let mut clock_iter = clock_generator.iter();
 

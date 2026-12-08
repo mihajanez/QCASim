@@ -4,7 +4,9 @@ use crate::objects::cell::{
     QCACell, QCACellIndex,
 };
 use crate::objects::layer::QCALayer;
-use crate::simulation::model::{ClockGeneratorSettingsTrait, SimulationModelSettingsTrait};
+use crate::simulation::model::{
+    ClockGeneratorSettingsTrait, ClockWaveform, SimulationModelSettingsTrait, UpdateOrder,
+};
 use crate::simulation::settings::{InputDescriptor, OptionsEntry, OptionsList};
 use serde::{Deserialize, Serialize};
 use serde_inline_default::serde_inline_default;
@@ -54,6 +56,15 @@ pub struct BistableModelSettings {
 
     #[serde_inline_default(12.9)]
     relative_permitivity: f64,
+
+    // Order of the cell updates within an iteration (see UpdateOrder). The
+    // default, 3, is the simultaneous (Jacobi) update the model has always
+    // used; 0-2 update the cells in place, as QCADesigner does.
+    #[serde_inline_default(3)]
+    update_order: usize,
+
+    #[serde_inline_default(0)]
+    update_seed: usize,
 }
 
 #[serde_inline_default]
@@ -82,6 +93,10 @@ pub struct BistableClockGeneratorSettings {
 
     #[serde_inline_default(20)]
     samples_per_input: usize,
+
+    // 0 = QCAForge's clock, 1 = QCADesigner's (see ClockWaveform).
+    #[serde_inline_default(0)]
+    waveform: usize,
 }
 
 impl BistableModelSettings {
@@ -96,6 +111,12 @@ impl SimulationModelSettingsTrait for BistableModelSettings {
     }
     fn get_convergence_tolerance(&self) -> f64 {
         self.convergence_tolerance
+    }
+    fn get_update_order(&self) -> UpdateOrder {
+        UpdateOrder::from_index(self.update_order)
+    }
+    fn get_update_seed(&self) -> u64 {
+        self.update_seed as u64
     }
 }
 
@@ -120,6 +141,9 @@ impl ClockGeneratorSettingsTrait for BistableClockGeneratorSettings {
     }
     fn get_samples_per_input(&self) -> usize {
         self.samples_per_input
+    }
+    fn get_waveform(&self) -> ClockWaveform {
+        ClockWaveform::from_index(self.waveform)
     }
 }
 
@@ -310,7 +334,13 @@ impl BistableModel {
             raw_energy(component_a, component_b)
         };
 
-        -(1.0 / (FOUR_PI_EPSILON * permitivity)) * energy
+        // The sums above take the dipole of each cell as the difference
+        // between its two fully polarized charge configurations, so they
+        // amount to E(+,+) - E(+,-) - E(-,+) + E(-,-) = 2 (E_same - E_opposite).
+        // Halve them, so that the result is the kink energy E_opposite -
+        // E_same, as defined in the literature and in QCADesigner: the same
+        // clock energies then give the same polarization as there.
+        -0.5 * (1.0 / (FOUR_PI_EPSILON * permitivity)) * energy
     }
 }
 
@@ -383,6 +413,35 @@ impl SimulationModelTrait for BistableModel {
                     choices: None,
                 },
             },
+            OptionsEntry::Input {
+                unique_id: "update_order".to_string(),
+                name: "Cell update order".to_string(),
+                description: "Order of the cell updates within an iteration: 0 = sequential in place (layout order), 1 = reverse, 2 = random (seeded), 3 = simultaneous (from the previous iteration)".to_string(),
+                descriptor: InputDescriptor::NumberInput {
+                    min: Some(0.0),
+                    max: Some(3.0),
+                    unit: None,
+                    whole_num: true,
+                    choices: Some(vec![
+                        "Sequential (layout order)".to_string(),
+                        "Reverse".to_string(),
+                        "Random (seeded)".to_string(),
+                        "Simultaneous".to_string(),
+                    ]),
+                },
+            },
+            OptionsEntry::Input {
+                unique_id: "update_seed".to_string(),
+                name: "Random order seed".to_string(),
+                description: "Seed of the random update order (order 2)".to_string(),
+                descriptor: InputDescriptor::NumberInput {
+                    min: Some(0.0),
+                    max: None,
+                    unit: None,
+                    whole_num: true,
+                    choices: None,
+                },
+            },
         ]
     }
 
@@ -447,6 +506,18 @@ impl SimulationModelTrait for BistableModel {
                     unit: None,
                     whole_num: true,
                     choices: None,
+                },
+            },
+            OptionsEntry::Input {
+                unique_id: "waveform".to_string(),
+                name: "Clock waveform".to_string(),
+                description: "Shape of the clock signals: 0 = QCAForge (switch, hold, release and relax phases of a quarter period each), 1 = QCADesigner (a clipped cosine with twice the amplitude range, as in QCADesigner and QCADesigner-E)".to_string(),
+                descriptor: InputDescriptor::NumberInput {
+                    min: Some(0.0),
+                    max: Some(1.0),
+                    unit: None,
+                    whole_num: true,
+                    choices: Some(vec!["QCAForge".to_string(), "QCADesigner".to_string()]),
                 },
             },
         ]
@@ -631,12 +702,18 @@ impl SimulationModelTrait for BistableModel {
 
         let mut effective_field = vec![0.0; num_components];
 
+        // In-place orders see the states already updated in this iteration;
+        // the simultaneous update sees only those of the previous iteration.
+        let neighbour_states =
+            if self.model_settings.get_update_order() == UpdateOrder::Simultaneous {
+                &self.index_cells_read_map
+            } else {
+                &self.index_cells_write_map
+            };
         if let Some(neighbors) = self.neighborhood_map.get(&cell_ind) {
             for neighbour in neighbors {
                 let neighbour_cell = {
-                    if let Some(neighbour_cell) =
-                        self.index_cells_read_map.get(&neighbour.cell_index)
-                    {
+                    if let Some(neighbour_cell) = neighbour_states.get(&neighbour.cell_index) {
                         neighbour_cell
                     } else if let Some(neighbour_cell) =
                         self.index_cells_static_map.get(&neighbour.cell_index)
@@ -731,5 +808,86 @@ impl SimulationModelTrait for BistableModel {
             return c.dot_probability_distribution.clone();
         }
         panic!("Cell not found");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::objects::cell::CellType;
+
+    fn qcadesigner_cell_architecture() -> QCACellArchitecture {
+        QCACellArchitecture {
+            side_length: 20.0,
+            dot_diameter: 5.0,
+            dot_count: 4,
+            dot_positions: vec![[4.5, 4.5], [4.5, -4.5], [-4.5, -4.5], [-4.5, 4.5]],
+            dot_tunnels: vec![(0, 1), (1, 2), (2, 3), (3, 0)],
+        }
+    }
+
+    fn cell(x: f64, y: f64) -> QCACell {
+        QCACell {
+            position: [x, y],
+            rotation: 0.0,
+            typ: CellType::Normal,
+            clock_phase_shift: 0.0,
+            dot_probability_distribution: vec![0.5; 4],
+            label: None,
+        }
+    }
+
+    /// QCADesigner's bistable_determine_Ek: dot charges of +-q/2 in the
+    /// pattern (+, -, +, -) for P = +1, Ek = E_opposite - E_same, in meV.
+    fn qcadesigner_kink_energy(a: &QCACell, b: &QCACell, arch: &QCACellArchitecture) -> f64 {
+        const Q: f64 = 1.602_176_634e-19;
+        const FOUR_PI_EPSILON: f64 = 1.11265005597565794635320037482e-10;
+        let sign = [1.0, -1.0, 1.0, -1.0];
+        let mut same = 0.0;
+        for k in 0..4 {
+            for j in 0..4 {
+                let pa = BistableModel::get_dot_position(k, a, arch, 0.0);
+                let pb = BistableModel::get_dot_position(j, b, arch, 0.0);
+                let d = 1e-9 * BistableModel::dot_distance(&pa, &pb);
+                same += sign[k] * sign[j] * Q * Q / 4.0 / d;
+            }
+        }
+        let c = 1.0 / (FOUR_PI_EPSILON * 12.9);
+        c * (-same - same) / Q * 1_000.0
+    }
+
+    #[test]
+    fn kink_energy_matches_qcadesigner() {
+        let arch = qcadesigner_cell_architecture();
+        let a = cell(0.0, 0.0);
+        // Neighbours in line, diagonal and two cells away.
+        for (x, y) in [
+            (20.0, 0.0),
+            (0.0, 20.0),
+            (20.0, 20.0),
+            (40.0, 0.0),
+            (40.0, 20.0),
+        ] {
+            let b = cell(x, y);
+            let ours = BistableModel::determine_kink_energy(
+                (&a, 0.0),
+                &arch,
+                0,
+                (&b, 0.0),
+                &arch,
+                0,
+                12.9,
+            );
+            let theirs = qcadesigner_kink_energy(&a, &b, &arch);
+            // QCAForge's clock values are negative energies (see the clock
+            // generator), hence the opposite sign.
+            assert!(
+                (ours + theirs).abs() < 1e-9 * theirs.abs(),
+                "({x}, {y}): {ours} vs {theirs}"
+            );
+        }
+        // Neighbours in line align, diagonal neighbours invert.
+        assert!(qcadesigner_kink_energy(&a, &cell(20.0, 0.0), &arch) > 0.0);
+        assert!(qcadesigner_kink_energy(&a, &cell(20.0, 20.0), &arch) < 0.0);
     }
 }

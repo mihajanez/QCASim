@@ -11,8 +11,13 @@
 //!   flips the y axis (QCADesigner's points down) and keeps the exact dot
 //!   positions and dot order, so a cell's polarization
 //!   P = ((q0 + q2) - (q1 + q3)) / Σq reads the same in both tools. The
-//!   design gets binary logic, the ICHA model (selected) and the bistable
-//!   model with QCADesigner's radius of effect (65 nm).
+//!   design gets binary logic and QCADesigner's default bistable settings
+//!   (selected): clock energies of 3.8e-23 J and 9.8e-22 J, QCADesigner's
+//!   clipped-cosine clock, a 65 nm radius of effect, a relative permittivity
+//!   of 12.9 and in-place cell updates. With these, QCAForge's bistable model
+//!   gives the same logic outputs as QCADesigner's bistable engine on the
+//!   QCADesigner-E benchmark circuits. The ICHA model is set up with the
+//!   same clock waveform.
 //! * **Export** writes every four-dot layer as a QCADesigner cell layer (layers
 //!   at the same height share one), with the dots placed where the layer's
 //!   cell architecture puts them.
@@ -40,6 +45,10 @@ pub const QCADESIGNER_FILE_EXTENSION: &str = "qca";
 pub const QCADESIGNER_LAYER_SEPARATION: f64 = 11.5;
 /// QCADesigner's default radius of effect of the bistable engine, in nm.
 pub const QCADESIGNER_RADIUS_OF_EFFECT: f64 = 65.0;
+/// QCADesigner's default clock low (hold) energy, 3.8e-23 J, in meV.
+pub const QCADESIGNER_CLOCK_LOW_MEV: f64 = 3.8e-23 / 1.602_176_634e-19 * 1_000.0;
+/// QCADesigner's default clock high (relax) energy, 9.8e-22 J, in meV.
+pub const QCADESIGNER_CLOCK_HIGH_MEV: f64 = 9.8e-22 / 1.602_176_634e-19 * 1_000.0;
 /// QCADesigner's default grid spacing (cell pitch), in nm.
 const QCADESIGNER_GRID_SPACING: f64 = 20.0;
 /// QCADesigner draws cells 18 nm wide on a 20 nm grid.
@@ -239,20 +248,61 @@ fn model_defaults(model_id: &str) -> Option<(Value, Value)> {
     ))
 }
 
-/// Simulation settings of imported designs: binary logic, the ICHA model
-/// (selected; it reproduces QCADesigner's single-layer reference circuits)
-/// and the bistable model with QCADesigner's radius of effect and relative
-/// permittivity, both with QCAForge's defaults otherwise.
+/// Simulation settings of imported designs: binary logic and the bistable
+/// model with QCADesigner's default bistable settings (selected), and the ICHA
+/// model with QCADesigner's clock waveform.
 fn imported_simulation_settings() -> SimulationSettings {
     let mut settings = SimulationSettings::new();
-    if let Some((mut model_settings, clock_generator_settings)) = model_defaults("bistable") {
-        if let Some(obj) = model_settings.as_object_mut() {
-            obj.insert(
-                "neighborhood_radius".into(),
-                Value::from(QCADESIGNER_RADIUS_OF_EFFECT),
-            );
-            obj.insert("relative_permitivity".into(), Value::from(12.9));
+    let set = |value: &mut Value, entries: &[(&str, Value)]| {
+        if let Some(obj) = value.as_object_mut() {
+            for (key, v) in entries {
+                obj.insert((*key).into(), v.clone());
+            }
         }
+    };
+    if let Some((model_settings, clock_generator_settings)) = model_defaults("icha_model") {
+        let mut clock_generator_settings = clock_generator_settings;
+        set(
+            &mut clock_generator_settings,
+            &[
+                ("waveform", Value::from(1)),
+                ("samples_per_input", Value::from(40)),
+            ],
+        );
+        settings.simulation_model_settings.insert(
+            "icha_model".into(),
+            SimulationModelSettings {
+                model_settings,
+                clock_generator_settings,
+            },
+        );
+    }
+    if let Some((mut model_settings, mut clock_generator_settings)) = model_defaults("bistable") {
+        // QCADesigner's bistable defaults (bistable_simulation.c): radius of
+        // effect, relative permittivity, convergence tolerance, iterations
+        // per sample; QCADesigner updates the cells in place.
+        set(
+            &mut model_settings,
+            &[
+                (
+                    "neighborhood_radius",
+                    Value::from(QCADESIGNER_RADIUS_OF_EFFECT),
+                ),
+                ("relative_permitivity", Value::from(12.9)),
+                ("convergence_tolerance", Value::from(1e-3)),
+                ("max_iterations", Value::from(100)),
+                ("update_order", Value::from(0)),
+            ],
+        );
+        set(
+            &mut clock_generator_settings,
+            &[
+                ("waveform", Value::from(1)),
+                ("amplitude_min", Value::from(QCADESIGNER_CLOCK_LOW_MEV)),
+                ("amplitude_max", Value::from(QCADESIGNER_CLOCK_HIGH_MEV)),
+                ("samples_per_input", Value::from(100)),
+            ],
+        );
         settings.simulation_model_settings.insert(
             "bistable".into(),
             SimulationModelSettings {
@@ -261,16 +311,6 @@ fn imported_simulation_settings() -> SimulationSettings {
             },
         );
         settings.selected_simulation_model_id = Some("bistable".into());
-    }
-    if let Some((model_settings, clock_generator_settings)) = model_defaults("icha_model") {
-        settings.simulation_model_settings.insert(
-            "icha_model".into(),
-            SimulationModelSettings {
-                model_settings,
-                clock_generator_settings,
-            },
-        );
-        settings.selected_simulation_model_id = Some("icha_model".into());
     }
     settings.logic_modality = Some(LogicModality::Binary);
     settings
@@ -861,8 +901,27 @@ psz=out
                 .simulation_settings
                 .selected_simulation_model_id
                 .as_deref(),
-            Some("icha_model")
+            Some("bistable")
         );
+        let bistable = &design.simulation_settings.simulation_model_settings["bistable"];
+        assert_eq!(bistable.clock_generator_settings["waveform"], 1);
+        assert!(
+            (bistable.clock_generator_settings["amplitude_min"]
+                .as_f64()
+                .unwrap()
+                - 0.2372)
+                .abs()
+                < 1e-4
+        );
+        assert!(
+            (bistable.clock_generator_settings["amplitude_max"]
+                .as_f64()
+                .unwrap()
+                - 6.1167)
+                .abs()
+                < 1e-4
+        );
+        assert_eq!(bistable.model_settings["update_order"], 0);
     }
 
     #[test]

@@ -6,7 +6,7 @@ QCASim is the simulation core and command-line tool of the QCAForge framework fo
 
 ## Features
 
-- **Simulation models**: the bistable approximation (binary cells, with a heuristic extension for eight-dot cells) and the quantum-mechanical ICHA model (intercellular Hartree approximation) for cells with any number of dots and electrons; the ICHA cell update order is selectable (sequential, reverse, random or simultaneous). Further models are added through a common model interface.
+- **Simulation models**: the bistable approximation (binary cells, with a heuristic extension for eight-dot cells) and the quantum-mechanical ICHA model (intercellular Hartree approximation) for cells with any number of dots and electrons; the cell update order (sequential, reverse, random or simultaneous) and the clock waveform (QCAForge's or QCADesigner's) are selectable. Further models are added through a common model interface. The bistable model reproduces QCADesigner's bistable engine on the QCADesigner-E example circuits ([validation](validation/qcadesigner/README.md)).
 - **Logic modality**: binary, ternary or quaternary logic per design. Eight-dot cells have four states (A, B, C, D); ternary logic treats the two zero states C and D as one value, quaternary logic keeps them apart, binary logic uses A and B only. The modality decides which input values are enumerated, how truth tables are read and how they are scored.
 - **File formats**: `.qcd` (QCA design: layout, cell architectures and all simulation settings) and `.qcs` (self-contained simulation results with metadata)
 - **QCADesigner interoperability**: `qca-sim convert` reads and writes QCADesigner and QCADesigner-E design files (`.qca`, binary four-dot cells), so the same layout can be simulated in both tools
@@ -53,9 +53,12 @@ qca-sim convert majority.qcd -o majority-quaternary.qcd --modality quaternary
 Imported designs keep the exact dot positions and dot order of QCADesigner's
 cells (so polarizations read the same in both tools), get one layer per
 QCADesigner cell layer, 11.5 nm apart (QCADesigner's default layer
-separation), binary logic and the ICHA model (the bistable model is set to
-QCADesigner's radius of effect, 65 nm). Crossover and vertical cell modes are
-imported as normal cells.
+separation), binary logic and QCADesigner's default bistable settings (clock
+energies 3.8e-23 J and 9.8e-22 J, QCADesigner's clock waveform, 65 nm radius
+of effect, relative permittivity 12.9, cells updated in place), with which the
+bistable model gives QCADesigner's outputs on the QCADesigner-E example
+circuits; see [validation/qcadesigner](validation/qcadesigner/README.md).
+Crossover and vertical cell modes are imported as normal cells.
 
 ### Robustness sweeps
 

@@ -1,7 +1,7 @@
 use super::{CellType, QCACellArchitecture, QCACellIndex, QCALayer, SimulationModelTrait};
 use crate::objects::cell::{polarization_to_dot_probability_distribution, QCACell};
 use crate::simulation::model::{
-    ClockGeneratorSettingsTrait, SimulationModelSettingsTrait, UpdateOrder,
+    ClockGeneratorSettingsTrait, ClockWaveform, SimulationModelSettingsTrait, UpdateOrder,
 };
 use crate::simulation::settings::{InputDescriptor, OptionsEntry, OptionsList};
 use nalgebra::{distance, DMatrix, DMatrixView, DVector, DVectorView, Point3, Schur};
@@ -422,6 +422,10 @@ pub struct ICHAClockGeneratorSettings {
 
     #[serde_inline_default(20)]
     samples_per_input: usize,
+
+    // 0 = QCAForge's clock, 1 = QCADesigner's (see ClockWaveform).
+    #[serde_inline_default(0)]
+    waveform: usize,
 }
 
 pub struct ICHAModel {
@@ -479,6 +483,9 @@ impl ClockGeneratorSettingsTrait for ICHAClockGeneratorSettings {
     }
     fn get_samples_per_input(&self) -> usize {
         self.samples_per_input
+    }
+    fn get_waveform(&self) -> ClockWaveform {
+        ClockWaveform::from_index(self.waveform)
     }
 }
 
@@ -687,6 +694,18 @@ impl SimulationModelTrait for ICHAModel {
                     choices: None,
                 },
             },
+            OptionsEntry::Input {
+                unique_id: "waveform".to_string(),
+                name: "Clock waveform".to_string(),
+                description: "Shape of the clock signals: 0 = QCAForge (switch, hold, release and relax phases of a quarter period each), 1 = QCADesigner (a clipped cosine with twice the amplitude range, as in QCADesigner and QCADesigner-E)".to_string(),
+                descriptor: InputDescriptor::NumberInput {
+                    min: Some(0.0),
+                    max: Some(1.0),
+                    unit: None,
+                    whole_num: true,
+                    choices: Some(vec!["QCAForge".to_string(), "QCADesigner".to_string()]),
+                },
+            },
         ]
     }
 
@@ -823,7 +842,6 @@ impl SimulationModelTrait for ICHAModel {
             .get(&layer.cell_architecture_id)
             .unwrap();
         let n = cell_architecture.dot_count as usize;
-        let ro_plus = 2.0 / n as f64;
 
         let clock_index = (internal_cell.cell.clock_phase_shift.rem_euclid(360.0) / 90.0) as usize;
         let clock_value = self.clock_states[clock_index];
@@ -840,25 +858,33 @@ impl SimulationModelTrait for ICHAModel {
         } else {
             &self.index_cells_write_map
         };
+        let vq = calculate_vq(self.model_settings.relative_permitivity);
+        let dot_positions_i: Vec<Point3<f64>> = (0..n)
+            .map(|i| {
+                QCACellInternal::get_dot_position(i, &internal_cell.cell, layer, cell_architecture)
+            })
+            .collect();
         for (ind, c) in self.index_cells_static_map.iter().chain(neighbours.iter()) {
             if *ind != cell_ind {
-                for i in 0..n {
-                    for j in 0..n {
-                        let dot_pos_i = QCACellInternal::get_dot_position(
-                            i,
-                            &internal_cell.cell,
-                            layer,
-                            cell_architecture,
-                        );
-                        let dot_pos_j =
-                            QCACellInternal::get_dot_position(j, &c.cell, layer, cell_architecture);
-
-                        let distance = distance(&dot_pos_i, &dot_pos_j);
-
-                        internal_cell.dot_potential[i] +=
-                            (calculate_vq(self.model_settings.relative_permitivity)
-                                * (c.dot_charge_probability[j] - ro_plus))
-                                / distance;
+                // Each neighbour's dots are placed with its own layer (height)
+                // and dot layout, and neutralized with its own background
+                // charge: designs may mix layers and cell architectures (e.g.
+                // multilayer crossings, or rotated cells imported from
+                // QCADesigner).
+                let layer_j = self.layer_map.get(&ind.layer).unwrap();
+                let architecture_j = self
+                    .cell_architectures_map
+                    .get(&layer_j.cell_architecture_id)
+                    .unwrap();
+                let n_j = architecture_j.dot_count as usize;
+                let ro_plus_j = 2.0 / n_j as f64;
+                for j in 0..n_j {
+                    let dot_pos_j =
+                        QCACellInternal::get_dot_position(j, &c.cell, layer_j, architecture_j);
+                    let charge_j = c.dot_charge_probability[j] - ro_plus_j;
+                    for i in 0..n {
+                        let distance = distance(&dot_positions_i[i], &dot_pos_j);
+                        internal_cell.dot_potential[i] += (vq * charge_j) / distance;
                     }
                 }
             }
