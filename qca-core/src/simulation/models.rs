@@ -4,13 +4,18 @@
 
 use crate::design::file::QCADesign;
 use crate::simulation::bistable::BistableModel;
+use crate::simulation::coherence::CoherenceVectorModel;
 use crate::simulation::get_num_inputs;
 use crate::simulation::icha::ICHAModel;
 use crate::simulation::model::SimulationModelTrait;
 
 /// A fresh instance of every built-in simulation model.
 pub fn available_models() -> Vec<Box<dyn SimulationModelTrait>> {
-    vec![Box::new(BistableModel::new()), Box::new(ICHAModel::new())]
+    vec![
+        Box::new(BistableModel::new()),
+        Box::new(CoherenceVectorModel::new()),
+        Box::new(ICHAModel::new()),
+    ]
 }
 
 /// Creates the built-in model with the given unique id.

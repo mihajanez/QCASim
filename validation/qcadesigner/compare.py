@@ -119,7 +119,8 @@ def forge_run(name, model, sequence, settings, tag):
     m = ss["simulation_model_settings"][model]
     m["clock_generator_settings"].update({"num_cycles": 1, "extra_periods": 0})
     for k, v in settings.items():
-        if k in ("samples_per_input", "amplitude_min", "amplitude_max", "waveform", "num_cycles", "extra_periods"):
+        if k in ("samples_per_input", "amplitude_min", "amplitude_max", "waveform", "num_cycles", "extra_periods",
+                 "clock_period"):
             m["clock_generator_settings"][k] = v
         else:
             m["model_settings"][k] = v

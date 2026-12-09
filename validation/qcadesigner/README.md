@@ -23,6 +23,7 @@ git clone https://github.com/FSillT/QCADesigner-E.git   # next to this file
 cargo build --release -p qca-sim                        # in the repository root
 ./compare.py --model bistable                           # vs. QCADesigner's bistable engine
 ./compare.py --model bistable --qcad-args "-r 0"        # QCADesigner without random cell order
+./compare.py --model coherence_vector --engine COHERENCE_VECTOR
 ./compare.py --model icha_model --engine COHERENCE_VECTOR
 ```
 
@@ -37,6 +38,7 @@ which the clocked pipeline holds only values computed from applied inputs
 |---|---|---|---|---|
 | bistable | bistable, sequential cell order | 19 / 19 | 143 / 143 | 285 / 291 |
 | bistable | bistable, default random cell order | 18 / 19 | 141 / 143 | 278 / 291 |
+| coherence vector | coherence vector | 19 / 19 | 143 / 143 | 279 / 291 |
 | ICHA | coherence vector | 16 / 19 | 135 / 143 | 273 / 291 |
 
 * **Bistable.** With the settings of an imported design (QCADesigner's clock
@@ -48,6 +50,23 @@ which the clocked pipeline holds only values computed from applied inputs
   output does not depend on the input, and whether it is stuck at 0 or 1
   depends on the order in which the cells are updated, in QCADesigner (random
   seed, or sequential order) as in QCASim.
+* **Coherence vector.** With the settings of an imported design
+  (QCADesigner's defaults: 1 K, relaxation time 1 fs, time step 0.1 fs,
+  Euler integration, radius of effect 80 nm, and QCADesigner's clock period)
+  the coherence vector model gives QCADesigner's outputs on every circuit,
+  including the 10-inverter chain (in the second pass). The differences over
+  all cycles are again in the first clock cycles, before the first inputs
+  reach the outputs, and come from the initial state. The cells within the
+  radius of effect are selected strictly, as in QCADesigner: on the 20 nm
+  grid the default radius of 80 nm falls exactly on the fourth cell in line,
+  and including that cell changes the output of `USE_charac_Maj`. The model
+  integrates the coherence vector (Bloch) equation in its standard form;
+  QCADesigner's implementation differs in the signs of some precession terms
+  and in the temperature factor of the time derivative, which, with a
+  relaxation time much shorter than a clock period, does not change any
+  output. QCAForge simulates the largest circuit (`USE_charac_FullAdder`,
+  3 inputs, 16 clock periods, 700 000 time steps) in 19 s, QCADesigner in
+  43 s on the same machine.
 * **ICHA.** QCADesigner has no ICHA model; its coherence vector engine is the
   closest one. ICHA gives the same outputs on 16 circuits. Besides the
   10-inverter chain, it differs on two layouts: in `USE_charac_Maj` the input

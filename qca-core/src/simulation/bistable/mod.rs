@@ -167,7 +167,7 @@ impl BistableModel {
     /// Distance between two cell centres, including the height difference
     /// of their layers (`z_a`, `z_b`), so that stacked layers (multilayer
     /// crossings, vias) interact across the layer separation.
-    fn cell_distance(cell_a: &QCACell, z_a: f64, cell_b: &QCACell, z_b: f64) -> f64 {
+    pub(crate) fn cell_distance(cell_a: &QCACell, z_a: f64, cell_b: &QCACell, z_b: f64) -> f64 {
         ((cell_a.position[0] - cell_b.position[0]).powf(2.0)
             + (cell_a.position[1] - cell_b.position[1]).powf(2.0)
             + (z_a - z_b).powf(2.0))
@@ -222,7 +222,7 @@ impl BistableModel {
     /// architectures rely on. That asymmetry was making cells fed only by
     /// weak cross-component neighbors settle on a spurious, input-independent
     /// polarization instead of tracking their actual neighbors.
-    fn determine_kink_energy(
+    pub(crate) fn determine_kink_energy(
         (cell_a, z_a): (&QCACell, f64),
         arch_a: &QCACellArchitecture,
         component_a: usize,

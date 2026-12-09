@@ -49,6 +49,11 @@ pub const QCADESIGNER_RADIUS_OF_EFFECT: f64 = 65.0;
 pub const QCADESIGNER_CLOCK_LOW_MEV: f64 = 3.8e-23 / 1.602_176_634e-19 * 1_000.0;
 /// QCADesigner's default clock high (relax) energy, 9.8e-22 J, in meV.
 pub const QCADESIGNER_CLOCK_HIGH_MEV: f64 = 9.8e-22 / 1.602_176_634e-19 * 1_000.0;
+/// QCADesigner's default radius of effect of the coherence vector engine, in nm.
+pub const QCADESIGNER_COHERENCE_RADIUS_OF_EFFECT: f64 = 80.0;
+/// Duration of QCADesigner's default coherence vector simulation, in ps; an
+/// exhaustive simulation spreads 2^(n+1) clock periods over it (n inputs).
+pub const QCADESIGNER_COHERENCE_DURATION_PS: f64 = 70.0;
 /// QCADesigner's default grid spacing (cell pitch), in nm.
 const QCADESIGNER_GRID_SPACING: f64 = 20.0;
 /// QCADesigner draws cells 18 nm wide on a 20 nm grid.
@@ -248,10 +253,12 @@ fn model_defaults(model_id: &str) -> Option<(Value, Value)> {
     ))
 }
 
-/// Simulation settings of imported designs: binary logic and the bistable
-/// model with QCADesigner's default bistable settings (selected), and the ICHA
-/// model with QCADesigner's clock waveform.
-fn imported_simulation_settings() -> SimulationSettings {
+/// Simulation settings of imported designs: binary logic, the bistable model
+/// with QCADesigner's default bistable settings (selected), the coherence
+/// vector model with QCADesigner's default coherence vector settings (the
+/// clock period of its exhaustive simulation of a design with `num_inputs`
+/// inputs), and the ICHA model with QCADesigner's clock waveform.
+fn imported_simulation_settings(num_inputs: usize) -> SimulationSettings {
     let mut settings = SimulationSettings::new();
     let set = |value: &mut Value, entries: &[(&str, Value)]| {
         if let Some(obj) = value.as_object_mut() {
@@ -271,6 +278,47 @@ fn imported_simulation_settings() -> SimulationSettings {
         );
         settings.simulation_model_settings.insert(
             "icha_model".into(),
+            SimulationModelSettings {
+                model_settings,
+                clock_generator_settings,
+            },
+        );
+    }
+    if let Some((mut model_settings, mut clock_generator_settings)) =
+        model_defaults("coherence_vector")
+    {
+        // QCADesigner's coherence vector defaults (coherence_vector.c): 1 K,
+        // relaxation time 1 fs, time step 0.1 fs, Euler integration, radius
+        // of effect 80 nm, relative permittivity 12.9; the duration of 70 ps
+        // holds 2^(n+1) clock periods.
+        set(
+            &mut model_settings,
+            &[
+                ("temperature", Value::from(1.0)),
+                ("relaxation_time", Value::from(1.0)),
+                ("time_step", Value::from(0.1)),
+                ("integration_method", Value::from(0)),
+                (
+                    "neighborhood_radius",
+                    Value::from(QCADESIGNER_COHERENCE_RADIUS_OF_EFFECT),
+                ),
+                ("relative_permitivity", Value::from(12.9)),
+            ],
+        );
+        let clock_period =
+            QCADESIGNER_COHERENCE_DURATION_PS / 2f64.powi(num_inputs.min(30) as i32 + 1);
+        set(
+            &mut clock_generator_settings,
+            &[
+                ("waveform", Value::from(1)),
+                ("amplitude_min", Value::from(QCADESIGNER_CLOCK_LOW_MEV)),
+                ("amplitude_max", Value::from(QCADESIGNER_CLOCK_HIGH_MEV)),
+                ("samples_per_input", Value::from(100)),
+                ("clock_period", Value::from(clock_period)),
+            ],
+        );
+        settings.simulation_model_settings.insert(
+            "coherence_vector".into(),
             SimulationModelSettings {
                 model_settings,
                 clock_generator_settings,
@@ -456,12 +504,17 @@ pub fn import_qcadesigner(text: &str) -> Result<QCADesignerImport, String> {
         ));
     }
 
+    let num_inputs = layers
+        .iter()
+        .flat_map(|l| &l.cells)
+        .filter(|c| c.typ == CellType::Input)
+        .count();
     Ok(QCADesignerImport {
         design: QCADesign {
             qca_core_version: crate::get_qca_core_version(),
             layers,
             cell_architectures: architectures,
-            simulation_settings: imported_simulation_settings(),
+            simulation_settings: imported_simulation_settings(num_inputs),
         },
         warnings,
     })
@@ -922,6 +975,11 @@ psz=out
                 < 1e-4
         );
         assert_eq!(bistable.model_settings["update_order"], 0);
+        // No inputs: 2 clock periods in QCADesigner's 70 ps.
+        let coherence = &design.simulation_settings.simulation_model_settings["coherence_vector"];
+        assert_eq!(coherence.clock_generator_settings["clock_period"], 35.0);
+        assert_eq!(coherence.clock_generator_settings["waveform"], 1);
+        assert_eq!(coherence.model_settings["neighborhood_radius"], 80.0);
     }
 
     #[test]
