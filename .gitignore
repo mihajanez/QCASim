@@ -8,3 +8,4 @@ examples original/
 validation/qcadesigner/QCADesigner-E/
 validation/qcadesigner/work/
 validation/qcadesigner/dump_sim
+validation/qcadesigner/__pycache__/

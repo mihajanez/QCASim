@@ -14,8 +14,12 @@
 //!   design gets binary logic and QCADesigner's default bistable settings
 //!   (selected): clock energies of 3.8e-23 J and 9.8e-22 J, QCADesigner's
 //!   clipped-cosine clock, a 65 nm radius of effect, a relative permittivity
-//!   of 12.9 and in-place cell updates. With these, QCAForge's bistable model
-//!   gives the same logic outputs as QCADesigner's bistable engine on the
+//!   of 12.9 and in-place cell updates. It also gets QCADesigner's default
+//!   coherence vector settings: 1 K, a relaxation time of 1 fs, a time step
+//!   of 0.1 fs, Euler integration, an 80 nm radius of effect and the clock
+//!   period of QCADesigner's exhaustive simulation (70 ps / 2^(n+1) for n
+//!   inputs). With these, QCAForge's bistable and coherence vector models
+//!   give the same logic outputs as QCADesigner's engines on the
 //!   QCADesigner-E benchmark circuits. The ICHA model is set up with the
 //!   same clock waveform.
 //! * **Export** writes every four-dot layer as a QCADesigner cell layer (layers

@@ -75,6 +75,19 @@ which the clocked pipeline holds only values computed from applied inputs
   sample count); in `USE_charac_FullAdder`, which crosses its wires through
   via cells on three layers, 6 of 8 values of each output agree.
 
+* **Interaction range.** The ICHA model adds the potentials of all cells,
+  QCADesigner only those within the radius of effect. With a radius of 120 nm
+  (`--set neighborhood_radius=120`), the coherence vector model agrees with
+  the ICHA model on 141 of 143 values (all circuits except the 10-inverter
+  chain), including `USE_charac_Maj` and `USE_charac_FullAdder`: these two
+  layouts work as intended only with the truncated interaction.
+
+`results.tsv` lists, per circuit, the agreeing values (second pass), the
+largest difference of the hold-window polarizations and the median duration
+of three runs of each engine on one core of a 2.1 GHz Intel Xeon virtual
+machine (QCAForge with `qca-sim sim`, QCADesigner with `dump_sim`, both
+including file input and output).
+
 The comparison found and fixed three problems in QCASim:
 
 * The bistable kink energy was twice the usual definition
