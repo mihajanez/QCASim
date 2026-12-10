@@ -29,6 +29,28 @@ pub struct QCASimulationMetadata {
 
     #[serde_inline_default(Vec::new())]
     pub stored_cells: Vec<QCACellIndex>,
+
+    /// How the iterations of the samples converged (files written before
+    /// 1.4.0 have none).
+    #[serde(default)]
+    pub convergence: Option<QCAConvergenceReport>,
+}
+
+/// Convergence of the self-consistent iterations of a simulation.
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct QCAConvergenceReport {
+    /// Largest number of iterations per sample (model setting).
+    pub max_iterations: usize,
+    /// Iterations over all samples.
+    pub total_iterations: usize,
+    /// Most iterations any sample needed.
+    pub most_iterations: usize,
+    /// Samples that reached the iteration limit without converging.
+    pub unconverged_samples: usize,
+    /// The first of them.
+    pub first_unconverged_sample: Option<usize>,
+    /// Warnings of the model (e.g. a diverging time integration).
+    pub warnings: Vec<String>,
 }
 
 pub struct QCACellData {
@@ -60,6 +82,7 @@ impl QCASimulationMetadata {
             duration: TimeDelta::zero(),
             num_samples: 0,
             stored_cells: Vec::new(),
+            convergence: None,
         }
     }
 }

@@ -107,6 +107,20 @@ pub trait SimulationModelTrait: Sync + Send {
 
     fn get_states(&self, cell_index: &QCACellIndex) -> Vec<f64>;
 
+    /// Updates all cells of one iteration of the simultaneous update order
+    /// at once (models that can do so in parallel) and returns whether all
+    /// of them converged, or None to have the cells updated one by one with
+    /// `calculate`. The result must not depend on the number of threads.
+    fn calculate_all(&mut self, _cell_indices: &[QCACellIndex]) -> Option<bool> {
+        None
+    }
+
+    /// Warnings about the simulation so far (e.g. a diverging integration),
+    /// stored with the results.
+    fn get_warnings(&self) -> Vec<String> {
+        vec![]
+    }
+
     /// Energy dissipation of the simulation so far, for models that follow
     /// the cells' energy.
     fn get_energy_report(&self) -> Option<QCAEnergyReport> {

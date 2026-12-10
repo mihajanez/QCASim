@@ -3,7 +3,7 @@ use crate::objects::cell::{dot_probability_distribution_to_polarization, CellTyp
 use crate::objects::generator::Generator;
 use crate::objects::layer::QCALayer;
 use crate::simulation::clock_generator::{ClockConfig, ClockGenerator};
-use crate::simulation::file::{QCACellData, QCASimulationData};
+use crate::simulation::file::{QCACellData, QCAConvergenceReport, QCASimulationData};
 use crate::simulation::input_generator::{CellInputConfig, CellInputGenerator};
 use crate::simulation::model::{SimulationModelTrait, UpdateOrder};
 use chrono::Local;
@@ -126,6 +126,10 @@ fn run_simulation_internal(
         .collect();
 
     let mut simulated_samples: usize = 0;
+    let mut convergence = QCAConvergenceReport {
+        max_iterations: model_settings.get_max_iterations(),
+        ..Default::default()
+    };
     for i in 0..num_samples {
         if check_cancelled(cancel_rx) {
             debug!("Simulation canceled");
@@ -161,8 +165,18 @@ fn run_simulation_internal(
                 ),
                 _ => {}
             }
-            for index in &update_indices {
-                stable &= sim_model.calculate(index.clone());
+            let all = if update_order == UpdateOrder::Simultaneous {
+                sim_model.calculate_all(&update_indices)
+            } else {
+                None
+            };
+            match all {
+                Some(all_stable) => stable &= all_stable,
+                None => {
+                    for index in &update_indices {
+                        stable &= sim_model.calculate(index.clone());
+                    }
+                }
             }
             if matches!(update_order, UpdateOrder::Reverse | UpdateOrder::Random) {
                 update_indices.sort();
@@ -171,8 +185,18 @@ fn run_simulation_internal(
             j += 1;
         }
 
+        convergence.total_iterations += j;
+        convergence.most_iterations = convergence.most_iterations.max(j);
         if !stable {
-            warn!("Unstable simulation loop detected")
+            if convergence.unconverged_samples == 0 {
+                warn!(
+                    "Sample {} did not converge within {} iterations",
+                    i,
+                    model_settings.get_max_iterations()
+                );
+                convergence.first_unconverged_sample = Some(i);
+            }
+            convergence.unconverged_samples += 1;
         }
 
         simulation_data
@@ -194,6 +218,8 @@ fn run_simulation_internal(
     }
     send_progress(SimulationProgress::Deinitializng, &progress_tx);
     simulation_data.energy = sim_model.get_energy_report();
+    convergence.warnings = sim_model.get_warnings();
+    simulation_data.metadata.convergence = Some(convergence);
     simulation_data.metadata.duration = Local::now() - simulation_data.metadata.start_time;
     simulation_data.metadata.num_samples = simulated_samples;
 

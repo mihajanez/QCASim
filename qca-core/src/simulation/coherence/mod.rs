@@ -78,6 +78,7 @@ use crate::simulation::model::{
 use crate::simulation::settings::{InputDescriptor, OptionsEntry, OptionsList};
 use log::warn;
 use nalgebra::DMatrix;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_inline_default::serde_inline_default;
 use std::collections::{BTreeMap, HashMap};
@@ -269,7 +270,22 @@ struct DynamicCell {
     neighbours: Vec<Neighbour>,
     state: CellState,
     energy: CellEnergy,
+    /// Kink energies acting on the cell in the previous time step.
+    previous_fields: [f64; 2],
 }
+
+/// Settings of a time step.
+#[derive(Clone, Copy)]
+struct StepParameters {
+    h: f64,
+    tau: f64,
+    temperature: f64,
+    runge_kutta: bool,
+    energy_at_end: bool,
+}
+
+/// Designs with at least this many simulated cells update them in parallel.
+const PARALLEL_CELLS: usize = 256;
 
 /// Input or fixed cell.
 struct StaticCell {
@@ -291,9 +307,6 @@ pub struct CoherenceVectorModel {
     previous_gamma: Option<[f64; 4]>,
     /// Clock energies [J] of the previous time step.
     step_gamma: [f64; 4],
-    /// Kink energies of the previous time step, at the offsets of the cells'
-    /// polarizations.
-    previous_fields: Vec<f64>,
     /// Simulated time [s].
     time: f64,
     diverged: bool,
@@ -583,7 +596,6 @@ impl CoherenceVectorModel {
             polarization: vec![],
             previous_gamma: None,
             step_gamma: [0.0; 4],
-            previous_fields: vec![],
             time: 0.0,
             diverged: false,
         }
@@ -664,8 +676,17 @@ impl CoherenceVectorModel {
 
         let amplitude_middle = 0.5 * (clock.amplitude_min + clock.amplitude_max) * MEV;
 
-        // Summed kink energies, at the offsets of the cells' polarizations.
-        let mut fields = vec![0.0; self.polarization.len()];
+        let parameters = StepParameters {
+            h,
+            tau,
+            temperature,
+            runge_kutta,
+            energy_at_end,
+        };
+        // Large designs update their cells in parallel; every cell depends
+        // only on the polarizations of the previous time step, so that the
+        // result does not depend on the number of threads.
+        let parallel = self.dynamic_cells.len() >= PARALLEL_CELLS;
         for step in 0..steps {
             // Clock energies in the middle of the time step.
             let s = (step as f64 + 0.5) / steps as f64;
@@ -677,18 +698,70 @@ impl CoherenceVectorModel {
                 self.step_gamma[next] < amplitude_middle && gamma[next] >= amplitude_middle
             });
             let time = self.time;
-
-            for cell in &self.dynamic_cells {
-                Self::kink_fields_into(
+            let step_gamma = self.step_gamma;
+            let polarization = &self.polarization;
+            let update = |cell: &mut DynamicCell| {
+                Self::step_cell(
                     cell,
-                    &self.polarization,
-                    &mut fields[cell.offset..cell.offset + cell.components],
+                    polarization,
+                    &gamma,
+                    &step_gamma,
+                    &new_cycle,
+                    time,
+                    &parameters,
+                )
+            };
+            let diverged = if parallel {
+                self.dynamic_cells
+                    .par_iter_mut()
+                    .map(update)
+                    .reduce(|| false, |a, b| a || b)
+            } else {
+                self.dynamic_cells
+                    .iter_mut()
+                    .map(update)
+                    .fold(false, |a, b| a || b)
+            };
+            if diverged && !self.diverged {
+                warn!(
+                    "Coherence vector model diverging; decrease the time step or increase the relaxation time"
                 );
+                self.diverged = true;
             }
-            for cell in self.dynamic_cells.iter_mut() {
-                let previous_gamma = self.step_gamma[cell.clock_zone];
+            for cell in &self.dynamic_cells {
+                Self::store_polarization(cell, &mut self.polarization);
+            }
+            self.step_gamma = gamma;
+            self.time += h;
+        }
+    }
+
+    /// Advances one cell by one time step and books its energy flows;
+    /// returns whether the integration diverged.
+    fn step_cell(
+        cell: &mut DynamicCell,
+        polarization: &[f64],
+        gamma: &[f64; 4],
+        step_gamma: &[f64; 4],
+        new_cycle: &[bool; 4],
+        time: f64,
+        parameters: &StepParameters,
+    ) -> bool {
+        let StepParameters {
+            h,
+            tau,
+            temperature,
+            runge_kutta,
+            energy_at_end,
+        } = *parameters;
+        let mut fields_buffer = [0.0; 2];
+        let cell_fields = &mut fields_buffer[..cell.components];
+        Self::kink_fields_into(cell, polarization, cell_fields);
+        let cell_fields: &[f64] = cell_fields;
+        {
+            {
+                let previous_gamma = step_gamma[cell.clock_zone];
                 let gamma = gamma[cell.clock_zone];
-                let cell_fields = &fields[cell.offset..cell.offset + cell.components];
 
                 // Energy that leaves the cell in this time step, from the
                 // state at its start: the change of the Hamiltonian (clock
@@ -708,7 +781,7 @@ impl CoherenceVectorModel {
                         let steady_energy = -gamma * lambda_ss[0] - 0.5 * pek * lambda_ss[2];
                         flows[0] = (energy - steady_energy) / tau * h;
                         flows[1] = lambda[0] * (gamma - previous_gamma);
-                        flows[2] = 0.5 * lambda[2] * (pek - self.previous_fields[cell.offset]);
+                        flows[2] = 0.5 * lambda[2] * (pek - cell.previous_fields[0]);
 
                         let next =
                             integrate_in(lambda, pek, gamma, &lambda_ss, tau, h, runge_kutta);
@@ -750,7 +823,7 @@ impl CoherenceVectorModel {
                         flows[1] = coherence * (gamma - previous_gamma);
                         for (k, field) in cell_fields.iter().enumerate() {
                             let p = rho.re[2 * k][2 * k] - rho.re[2 * k + 1][2 * k + 1];
-                            flows[2] += 0.5 * p * (field - self.previous_fields[cell.offset + k]);
+                            flows[2] += 0.5 * p * (field - cell.previous_fields[k]);
                         }
 
                         let next =
@@ -800,24 +873,15 @@ impl CoherenceVectorModel {
                     energy.current[c] += flows[c];
                 }
 
+                cell.previous_fields[..cell_fields.len()].copy_from_slice(cell_fields);
                 // A time step too large for the relaxation time makes the
                 // explicit integration unstable.
                 if !magnitude.is_finite() || magnitude > 1.5 {
-                    if !self.diverged {
-                        warn!(
-                            "Coherence vector model diverging; decrease the time step or increase the relaxation time"
-                        );
-                        self.diverged = true;
-                    }
                     cell.state = cell.state.steady(cell_fields, gamma, temperature);
+                    return true;
                 }
+                false
             }
-            for cell in &self.dynamic_cells {
-                Self::store_polarization(cell, &mut self.polarization);
-            }
-            std::mem::swap(&mut fields, &mut self.previous_fields);
-            self.step_gamma = gamma;
-            self.time += h;
         }
     }
 }
@@ -1065,7 +1129,6 @@ impl SimulationModelTrait for CoherenceVectorModel {
         self.polarization.clear();
         self.previous_gamma = None;
         self.step_gamma = [0.0; 4];
-        self.previous_fields.clear();
         self.time = 0.0;
         self.diverged = false;
 
@@ -1110,6 +1173,7 @@ impl SimulationModelTrait for CoherenceVectorModel {
                             neighbours: vec![],
                             state: CellState::new(components),
                             energy: CellEnergy::default(),
+                            previous_fields: [0.0; 2],
                         });
                     }
                 }
@@ -1178,13 +1242,11 @@ impl SimulationModelTrait for CoherenceVectorModel {
             None => {
                 self.solve_steady_state(&gamma);
                 self.step_gamma = gamma;
-                self.previous_fields = vec![0.0; self.polarization.len()];
-                for cell in &self.dynamic_cells {
-                    Self::kink_fields_into(
-                        cell,
-                        &self.polarization,
-                        &mut self.previous_fields[cell.offset..cell.offset + cell.components],
-                    );
+                let polarization = &self.polarization;
+                for cell in self.dynamic_cells.iter_mut() {
+                    let mut fields = [0.0; 2];
+                    Self::kink_fields_into(cell, polarization, &mut fields[..cell.components]);
+                    cell.previous_fields = fields;
                 }
             }
             Some(previous) => self.advance(&previous, &gamma),
@@ -1205,6 +1267,14 @@ impl SimulationModelTrait for CoherenceVectorModel {
             polarization.iter_mut().for_each(|p| *p /= sum);
         }
         polarization_to_dot_probability_distribution(&polarization)
+    }
+
+    fn get_warnings(&self) -> Vec<String> {
+        if self.diverged {
+            vec!["The time integration diverged (the affected cells were reset to their equilibrium); decrease the time step or increase the relaxation time".to_string()]
+        } else {
+            vec![]
+        }
     }
 
     fn get_energy_report(&self) -> Option<QCAEnergyReport> {

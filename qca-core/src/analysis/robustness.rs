@@ -851,6 +851,10 @@ pub struct SweepPoint {
     pub simulation_file: Option<String>,
     #[serde(default)]
     pub duration_ms: u64,
+    /// Samples of the variant's simulation that did not converge within the
+    /// iteration limit (their states, and so the score, are unreliable).
+    #[serde(default)]
+    pub unconverged_samples: usize,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -1072,6 +1076,7 @@ fn run_job(
         design_file: None,
         simulation_file: None,
         duration_ms: 0,
+        unconverged_samples: 0,
     };
 
     let mut assignments = vec![(&context.x_target, job.x)];
@@ -1084,6 +1089,11 @@ fn run_job(
         let Some(simulation) = simulate(&design, cancel, on_progress)? else {
             return Ok(None);
         };
+        point.unconverged_samples = simulation
+            .metadata
+            .convergence
+            .as_ref()
+            .map_or(0, |c| c.unconverged_samples);
         let table = compute_truth_table(
             &design,
             &simulation,

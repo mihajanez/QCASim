@@ -9,6 +9,7 @@ edition = "2021"
 chrono = { version = "0.4.40", features = ["serde"] }
 log = "0.4.28"
 nalgebra = "0.33.0"
+rayon = "1.10"
 semver = "^1.0"
 serde = { version = "1.0.139", features = ["derive"] }
 serde-inline-default = "0.2.0"

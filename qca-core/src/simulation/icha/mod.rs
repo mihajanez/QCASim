@@ -5,6 +5,7 @@ use crate::simulation::model::{
 };
 use crate::simulation::settings::{InputDescriptor, OptionsEntry, OptionsList};
 use nalgebra::{distance, DMatrix, DMatrixView, DVector, DVectorView, Point3};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_inline_default::serde_inline_default;
 use std::collections::HashMap;
@@ -1209,6 +1210,46 @@ impl SimulationModelTrait for ICHAModel {
         }
         old.copy_from_slice(&new_charges);
         stable
+    }
+
+    fn calculate_all(&mut self, _cell_indices: &[QCACellIndex]) -> Option<bool> {
+        if self.model_settings.get_update_order() != UpdateOrder::Simultaneous {
+            return None;
+        }
+        // In the simultaneous order every cell is computed from the
+        // occupancies of the previous iteration, so that the cells are
+        // independent and are computed in parallel; the result does not
+        // depend on the number of threads.
+        let simulated: Vec<usize> = (0..self.cells.len())
+            .filter(|&c| self.cells[c].simulated)
+            .collect();
+        let new_charges: Vec<Vec<f64>> = simulated
+            .par_iter()
+            .map(|&index| {
+                Self::ground_state(
+                    &self.cells,
+                    &self.source_dots,
+                    index,
+                    &self.previous_charges,
+                    &self.charges,
+                    &self.clock_states,
+                    &self.model_settings,
+                    &self.clock_generator_settings,
+                )
+            })
+            .collect();
+        let mut stable = true;
+        for (&index, new) in simulated.iter().zip(&new_charges) {
+            let cell = &self.cells[index];
+            let old = &mut self.charges[cell.offset..cell.offset + cell.dots];
+            for i in 0..cell.dots {
+                if (new[i] - old[i]).abs() > self.model_settings.convergence_tolerance {
+                    stable = false;
+                }
+            }
+            old.copy_from_slice(new);
+        }
+        Some(stable)
     }
 
     fn get_states(&self, cell_ind: &QCACellIndex) -> Vec<f64> {

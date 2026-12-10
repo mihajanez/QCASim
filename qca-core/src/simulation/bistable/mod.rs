@@ -5,12 +5,17 @@ use crate::simulation::model::{
     ClockGeneratorSettingsTrait, ClockWaveform, SimulationModelSettingsTrait, UpdateOrder,
 };
 use crate::simulation::settings::{InputDescriptor, OptionsEntry, OptionsList};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_inline_default::serde_inline_default;
 use std::collections::HashMap;
 
 /// Largest number of polarization components of a cell (eight-dot cells).
 const MAX_COMPONENTS: usize = 2;
+
+/// Designs with at least this many cells compute the simultaneous update
+/// order in parallel.
+const PARALLEL_CELLS: usize = 1024;
 
 struct BistableNeighbor {
     /// Offset of the neighbour's polarization components in the
@@ -231,6 +236,135 @@ impl ClockGeneratorSettingsTrait for BistableClockGeneratorSettings {
 }
 
 impl BistableModel {
+    /// New dot occupancies of the simulated cell in `slot`, from the
+    /// polarizations `neighbour_states` of its neighbours.
+    fn new_distribution(
+        slot: &BistableSlot,
+        neighbour_states: &[f64],
+        clock_states: &[f64; 4],
+    ) -> [f64; 4 * MAX_COMPONENTS] {
+        let num_components = slot.components;
+        let clock_value = 2.0 * clock_states[slot.clock_index];
+        if slot.two_state {
+            // Two-state cells (the common case): the same arithmetic as the
+            // general path below, specialised to one component.
+            let mut field = 0.0;
+            for &(offset, kink_energy) in &slot.two_state_terms {
+                field += kink_energy * neighbour_states[offset];
+            }
+            let polar_math = field / clock_value;
+            let l1 = polar_math.abs();
+            let saturated_l1 = if l1 > 1000.0 {
+                1.0 - 1e-9
+            } else if l1 < 0.001 {
+                l1
+            } else {
+                l1 / f64::sqrt(1.0 + l1 * l1)
+            };
+            let new_polarization = if l1 > 0.0 {
+                polar_math.signum() * saturated_l1
+            } else {
+                0.0
+            };
+            let offset = (1.0 - new_polarization.abs()) / 2.0;
+            let p1 = 0.0f64.max(new_polarization) + offset;
+            let p_neg1 = 0.0f64.max(-new_polarization) + offset;
+            let mut new_distribution = [0.0; 4 * MAX_COMPONENTS];
+            new_distribution[..4].copy_from_slice(&[p1, p_neg1, p1, p_neg1]);
+            return new_distribution;
+        }
+        let mut effective_field = [0.0; MAX_COMPONENTS];
+        {
+            for neighbour in &slot.neighbours {
+                let offset = neighbour.polarization_offset;
+                let neighbour_polarization =
+                    &neighbour_states[offset..offset + neighbour.components];
+                for k in 0..num_components {
+                    for l in 0..neighbour.components {
+                        effective_field[k] += neighbour.kink_energy[k * neighbour.components + l]
+                            * neighbour_polarization[l];
+                    }
+                }
+            }
+        }
+
+        // The components together share a single charge budget (the sum of
+        // their magnitudes cannot exceed 1.0, enforced by
+        // polarization_to_dot_probability_distribution). A cell with several
+        // components (e.g. this architecture's tri-state cells) represents a
+        // genuinely multi-valued signal - each component/sign combination is
+        // a distinct, mutually exclusive state the cell can settle into, the
+        // way a real bistable cell commits to one energy well rather than
+        // averaging between them. So when several neighbors pull in favor of
+        // different components (e.g. a majority-gate junction fed by input
+        // lines that don't all happen to use the same component), the cell
+        // must commit to whichever single component has the strongest net
+        // pull, not blend proportionally across all of them: proportional
+        // blending can't ever produce a definite k-out-of-n majority decision
+        // - two weaker votes agreeing on one component and a single stronger
+        // vote on another would settle on a fixed in-between ratio rather
+        // than committing to the majority side. Saturate the combined L1
+        // magnitude with the same tanh-like curve the original scalar model
+        // used (representing overall confidence across every component, so a
+        // near-tied field still ends up weakly polarized rather than
+        // snapping hard to a coin flip), then apply all of that saturated
+        // magnitude to the single dominant component and zero the rest.
+        let mut polar_math = [0.0; MAX_COMPONENTS];
+        for k in 0..num_components {
+            polar_math[k] = effective_field[k] / clock_value;
+        }
+        let polar_math = &polar_math[..num_components];
+        let l1: f64 = polar_math.iter().map(|v| v.abs()).sum();
+
+        let saturated_l1 = if l1 > 1000.0 {
+            1.0 - 1e-9
+        } else if l1 < 0.001 {
+            l1
+        } else {
+            l1 / f64::sqrt(1.0 + l1 * l1)
+        };
+
+        let mut new_polarization = [0.0; MAX_COMPONENTS];
+        if l1 > 0.0 {
+            let (dominant, &dominant_value) = polar_math
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.abs().partial_cmp(&b.abs()).unwrap())
+                .unwrap();
+            new_polarization[dominant] = dominant_value.signum() * saturated_l1;
+        }
+
+        let mut new_distribution = [0.0; 4 * MAX_COMPONENTS];
+        polarization_to_distribution(
+            &new_polarization[..num_components],
+            &mut new_distribution[..4 * num_components],
+        );
+        new_distribution
+    }
+
+    /// Stores the new dot occupancies of the cell in `slot` and returns
+    /// whether they changed by at most the convergence tolerance.
+    fn store(&mut self, slot: usize, new_distribution: &[f64]) -> bool {
+        let slot = &self.slots[slot];
+        let n = slot.components;
+        let distribution =
+            &mut self.distribution[slot.distribution_offset..slot.distribution_offset + 4 * n];
+        let mut stable = true;
+        for i in 0..4 * n {
+            if (new_distribution[i] - distribution[i]).abs()
+                > self.model_settings.convergence_tolerance
+            {
+                stable = false;
+            }
+        }
+        distribution.copy_from_slice(&new_distribution[..4 * n]);
+        distribution_to_polarization(
+            distribution,
+            &mut self.polarization[slot.polarization_offset..slot.polarization_offset + n],
+        );
+        stable
+    }
+
     pub fn new() -> Self {
         BistableModel {
             clock_states: [0.0, 0.0, 0.0, 0.0],
@@ -793,12 +927,11 @@ impl SimulationModelTrait for BistableModel {
     }
 
     fn calculate(&mut self, cell_ind: QCACellIndex) -> bool {
-        let slot = &self.slots[self.slot_index[cell_ind.layer][cell_ind.cell]];
+        let index = self.slot_index[cell_ind.layer][cell_ind.cell];
+        let slot = &self.slots[index];
         if !slot.simulated {
             return true;
         }
-        let num_components = slot.components;
-
         // In-place orders see the states already updated in this iteration;
         // the simultaneous update sees only those of the previous iteration.
         let neighbour_states =
@@ -807,129 +940,37 @@ impl SimulationModelTrait for BistableModel {
             } else {
                 &self.polarization
             };
-        let clock_value = 2.0 * self.clock_states[slot.clock_index];
-        if slot.two_state {
-            // Two-state cells (the common case): the same arithmetic as the
-            // general path below, specialised to one component.
-            let mut field = 0.0;
-            for &(offset, kink_energy) in &slot.two_state_terms {
-                field += kink_energy * neighbour_states[offset];
-            }
-            let polar_math = field / clock_value;
-            let l1 = polar_math.abs();
-            let saturated_l1 = if l1 > 1000.0 {
-                1.0 - 1e-9
-            } else if l1 < 0.001 {
-                l1
-            } else {
-                l1 / f64::sqrt(1.0 + l1 * l1)
-            };
-            let new_polarization = if l1 > 0.0 {
-                polar_math.signum() * saturated_l1
-            } else {
-                0.0
-            };
-            let offset = (1.0 - new_polarization.abs()) / 2.0;
-            let p1 = 0.0f64.max(new_polarization) + offset;
-            let p_neg1 = 0.0f64.max(-new_polarization) + offset;
-            let new_distribution = [p1, p_neg1, p1, p_neg1];
-            let distribution_offset = slot.distribution_offset;
-            let polarization_offset = slot.polarization_offset;
-            let distribution = &mut self.distribution[distribution_offset..distribution_offset + 4];
-            let tolerance = self.model_settings.convergence_tolerance;
-            // (written as in the general path, so that a NaN counts as stable there too)
-            let stable =
-                (0..4).all(|i| !((new_distribution[i] - distribution[i]).abs() > tolerance));
-            distribution.copy_from_slice(&new_distribution);
-            distribution_to_polarization(
-                distribution,
-                &mut self.polarization[polarization_offset..polarization_offset + 1],
-            );
-            return stable;
-        }
-        let mut effective_field = [0.0; MAX_COMPONENTS];
+        let new_distribution = Self::new_distribution(slot, neighbour_states, &self.clock_states);
+        self.store(index, &new_distribution)
+    }
+
+    fn calculate_all(&mut self, _cell_indices: &[QCACellIndex]) -> Option<bool> {
+        // Large designs in the simultaneous order compute their cells in
+        // parallel (every cell from the previous iteration's states, so that
+        // the result does not depend on the number of threads).
+        if self.model_settings.get_update_order() != UpdateOrder::Simultaneous
+            || self.slots.len() < PARALLEL_CELLS
         {
-            for neighbour in &slot.neighbours {
-                let offset = neighbour.polarization_offset;
-                let neighbour_polarization =
-                    &neighbour_states[offset..offset + neighbour.components];
-                for k in 0..num_components {
-                    for l in 0..neighbour.components {
-                        effective_field[k] += neighbour.kink_energy[k * neighbour.components + l]
-                            * neighbour_polarization[l];
-                    }
-                }
-            }
+            return None;
         }
-
-        // The components together share a single charge budget (the sum of
-        // their magnitudes cannot exceed 1.0, enforced by
-        // polarization_to_dot_probability_distribution). A cell with several
-        // components (e.g. this architecture's tri-state cells) represents a
-        // genuinely multi-valued signal - each component/sign combination is
-        // a distinct, mutually exclusive state the cell can settle into, the
-        // way a real bistable cell commits to one energy well rather than
-        // averaging between them. So when several neighbors pull in favor of
-        // different components (e.g. a majority-gate junction fed by input
-        // lines that don't all happen to use the same component), the cell
-        // must commit to whichever single component has the strongest net
-        // pull, not blend proportionally across all of them: proportional
-        // blending can't ever produce a definite k-out-of-n majority decision
-        // - two weaker votes agreeing on one component and a single stronger
-        // vote on another would settle on a fixed in-between ratio rather
-        // than committing to the majority side. Saturate the combined L1
-        // magnitude with the same tanh-like curve the original scalar model
-        // used (representing overall confidence across every component, so a
-        // near-tied field still ends up weakly polarized rather than
-        // snapping hard to a coin flip), then apply all of that saturated
-        // magnitude to the single dominant component and zero the rest.
-        let mut polar_math = [0.0; MAX_COMPONENTS];
-        for k in 0..num_components {
-            polar_math[k] = effective_field[k] / clock_value;
-        }
-        let polar_math = &polar_math[..num_components];
-        let l1: f64 = polar_math.iter().map(|v| v.abs()).sum();
-
-        let saturated_l1 = if l1 > 1000.0 {
-            1.0 - 1e-9
-        } else if l1 < 0.001 {
-            l1
-        } else {
-            l1 / f64::sqrt(1.0 + l1 * l1)
-        };
-
-        let mut new_polarization = [0.0; MAX_COMPONENTS];
-        if l1 > 0.0 {
-            let (dominant, &dominant_value) = polar_math
-                .iter()
-                .enumerate()
-                .max_by(|(_, a), (_, b)| a.abs().partial_cmp(&b.abs()).unwrap())
-                .unwrap();
-            new_polarization[dominant] = dominant_value.signum() * saturated_l1;
-        }
-
-        let mut new_distribution = [0.0; 4 * MAX_COMPONENTS];
-        let new_distribution = &mut new_distribution[..4 * num_components];
-        polarization_to_distribution(&new_polarization[..num_components], new_distribution);
-        let distribution_offset = slot.distribution_offset;
-        let polarization_offset = slot.polarization_offset;
-        let distribution =
-            &mut self.distribution[distribution_offset..distribution_offset + 4 * num_components];
+        let simulated: Vec<usize> = (0..self.slots.len())
+            .filter(|&s| self.slots[s].simulated)
+            .collect();
+        let new_distributions: Vec<[f64; 4 * MAX_COMPONENTS]> = simulated
+            .par_iter()
+            .map(|&s| {
+                Self::new_distribution(
+                    &self.slots[s],
+                    &self.previous_polarization,
+                    &self.clock_states,
+                )
+            })
+            .collect();
         let mut stable = true;
-        for i in 0..new_distribution.len() {
-            if (new_distribution[i] - distribution[i]).abs()
-                > self.model_settings.convergence_tolerance
-            {
-                stable = false;
-            }
+        for (&s, new_distribution) in simulated.iter().zip(&new_distributions) {
+            stable &= self.store(s, new_distribution);
         }
-        distribution.copy_from_slice(new_distribution);
-        distribution_to_polarization(
-            distribution,
-            &mut self.polarization[polarization_offset..polarization_offset + num_components],
-        );
-
-        stable
+        Some(stable)
     }
 
     fn get_states(&self, cell_ind: &QCACellIndex) -> Vec<f64> {

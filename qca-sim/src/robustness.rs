@@ -560,6 +560,11 @@ fn run(m: &ArgMatches) -> Result<(), Box<dyn Error>> {
         job_id: slurm_job_id(),
     }];
     let errors = run.points.iter().filter(|p| p.error.is_some()).count();
+    let unconverged = run
+        .points
+        .iter()
+        .filter(|p| p.unconverged_samples > 0)
+        .count();
     let tmp = output.with_extension("json.tmp");
     fs::write(&tmp, serde_json::to_string(&run)?)?;
     fs::rename(&tmp, &output)?;
@@ -572,6 +577,11 @@ fn run(m: &ArgMatches) -> Result<(), Box<dyn Error>> {
         run.duration_ms as f64 / 1000.0,
         run.cpu_ms.unwrap_or(0) as f64 / 1000.0
     );
+    if unconverged > 0 {
+        eprintln!(
+            "warning: {unconverged} points have samples that did not converge within the iteration limit"
+        );
+    }
     Ok(())
 }
 

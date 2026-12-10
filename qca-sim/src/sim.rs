@@ -1,6 +1,7 @@
 use clap::builder::PathBufValueParser;
 use clap::{Arg, ArgMatches, Command};
 use indicatif::{ProgressBar, ProgressStyle};
+use qca_core::design::check::{check_design, IssueSeverity};
 use qca_core::design::file::{QCADesignFile, DESIGN_FILE_EXTENSION};
 use qca_core::simulation::file::{write_to_file, SIMULATION_FILE_EXTENSION};
 use qca_core::simulation::models::prepare_simulation;
@@ -50,6 +51,14 @@ pub fn run_sim(matches: &ArgMatches) -> Result<(), Box<dyn Error>> {
         .map_err(|e| format!("Invalid design file {}: {}", input.display(), e))?;
     let qca_design = qca_design_file.design;
 
+    // Layout problems are reported, but do not stop the simulation.
+    for issue in check_design(&qca_design)
+        .iter()
+        .filter(|i| i.severity != IssueSeverity::Info)
+    {
+        eprintln!("design check: {}", issue.message);
+    }
+
     let (sim_model, custom_input_sequence) = prepare_simulation(&qca_design)?;
 
     let max_samples = get_num_samples(
@@ -90,6 +99,27 @@ pub fn run_sim(matches: &ArgMatches) -> Result<(), Box<dyn Error>> {
 
     progress_bar.finish_and_clear();
     println!("Simulation written to: {}", output.to_str().unwrap());
+
+    if let Some(convergence) = &simulation_data.metadata.convergence {
+        let samples = simulation_data.metadata.num_samples.max(1);
+        println!(
+            "Iterations per sample: {:.2} on average, at most {} (limit {})",
+            convergence.total_iterations as f64 / samples as f64,
+            convergence.most_iterations,
+            convergence.max_iterations
+        );
+        if convergence.unconverged_samples > 0 {
+            println!(
+                "Warning: {} of {} samples did not converge (first: sample {}); increase the iteration limit or the number of samples",
+                convergence.unconverged_samples,
+                samples,
+                convergence.first_unconverged_sample.unwrap_or(0)
+            );
+        }
+        for warning in &convergence.warnings {
+            println!("Warning: {warning}");
+        }
+    }
 
     if let Some(energy) = &simulation_data.energy {
         // 1 eV = 1000 meV; QCADesigner-E reports energies in eV.

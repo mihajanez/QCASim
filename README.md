@@ -8,6 +8,8 @@ QCASim is the simulation core and command-line tool of the QCAForge framework fo
 
 - **Simulation models**: the bistable approximation (binary cells, with a heuristic extension for eight-dot cells), the time-dependent coherence vector model (each cell a two-state quantum system that precesses and relaxes towards thermal equilibrium; cells with several polarization components are simulated with the equivalent density-matrix equation; its defaults are QCADesigner's, for cells of about 20 nm, and larger cells need a minimum clock amplitude and a temperature near zero) and the quantum-mechanical ICHA model (intercellular Hartree approximation) for cells with any number of dots and electrons; the cell update order (sequential, reverse, random or simultaneous) and the clock waveform (QCAForge's, QCADesigner's or, for the coherence vector model, QCADesigner-E's Gaussian clock) are selectable. Further models are added through a common model interface. The bistable and coherence vector models reproduce QCADesigner's bistable and coherence vector engines on the QCADesigner-E example circuits ([validation](validation/qcadesigner/README.md)).
 - **Energy dissipation**: the coherence vector model computes, for every cell and clock cycle, the energy dissipated to the thermal bath and the energy exchanged with the clock and with the neighbouring cells, and stores it as an energy report in the simulation file; it reproduces the energy estimates of QCADesigner-E ([validation](validation/qcadesigner/README.md#energy-dissipation)).
+- **Performance and reliability**: one simulation uses several cores where the result does not depend on the order of the cell updates (the coherence vector model of large designs, and the simultaneous update order of the ICHA and bistable models), with results that are identical for any number of threads; the ICHA model computes only the ground state of each cell (Lanczos method). Every simulation file records how the iterations converged (iterations per sample, samples that reached the iteration limit, model warnings such as a diverging integration), and robustness sweeps flag variants with unconverged samples.
+- **Design check**: `qca-sim check` (and every `qca-sim sim`) reports overlapping cells, cells that nothing can drive (no neighbour, or none in the same or the previous clock zone), clock phases that are not multiples of 90°, and missing, unlabelled or duplicate inputs and outputs.
 - **Logic modality**: binary, ternary or quaternary logic per design. Eight-dot cells have four states (A, B, C, D); ternary logic treats the two zero states C and D as one value, quaternary logic keeps them apart, binary logic uses A and B only. The modality decides which input values are enumerated, how truth tables are read and how they are scored.
 - **File formats**: `.qcd` (QCA design: layout, cell architectures and all simulation settings) and `.qcs` (self-contained simulation results with metadata)
 - **QCADesigner interoperability**: `qca-sim convert` reads and writes QCADesigner and QCADesigner-E design files (`.qca`, binary four-dot cells), so the same layout can be simulated in both tools
@@ -36,6 +38,15 @@ qca-sim sim examples/line.qcd
 
 With the coherence vector model, `qca-sim sim` also prints the energy
 dissipated to the thermal bath, in total and per clock cycle.
+
+The number of threads of a simulation follows `RAYON_NUM_THREADS` (default: all cores).
+
+### Check a design
+
+```bash
+qca-sim check examples/flipflop1.qcd
+qca-sim check adder.qca
+```
 
 ### Truth table of a simulation
 
@@ -96,7 +107,7 @@ Use the Jupyter notebook `scripts/analysis.ipynb` for interactive analysis of si
 ## File Formats
 
 - **`.qcd`**: QCA design files containing circuit layout, cell positions, and simulation parameters
-- **`.qcs`**: QCA simulation files containing simulation results and metadata (a tar archive: `DESIGN.json`, `METADATA.json`, `DATA.bin` and, for models that compute it, the energy report `ENERGY.json`, with energies in meV and times in ps)
+- **`.qcs`**: QCA simulation files containing simulation results and metadata (a tar archive: `DESIGN.json`, `METADATA.json` with the convergence report, `DATA.bin` and, for models that compute it, the energy report `ENERGY.json`, with energies in meV and times in ps)
 - **`.qca`**: QCADesigner / QCADesigner-E design files (import and export, binary cells)
 
 A design's `simulation_settings.logic_modality` (`"binary"`, `"ternary"` or
