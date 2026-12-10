@@ -1003,6 +1003,7 @@ mod tests {
             clock_phase_shift: 0.0,
             dot_probability_distribution: vec![0.5; 4],
             label: None,
+            mode: None,
         }
     }
 

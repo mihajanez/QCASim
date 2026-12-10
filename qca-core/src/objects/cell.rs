@@ -18,6 +18,17 @@ pub struct QCACellIndex {
     pub cell: usize,
 }
 
+/// QCADesigner's cell display modes. They mark the cells of multilayer
+/// crossings (crossover cells on the upper layers, vertical cells forming the
+/// vias between layers); as in QCADesigner, they do not change the
+/// simulation, which places every cell at the height of its layer.
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum CellMode {
+    Crossover,
+    Vertical,
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct QCACell {
     pub position: [f64; 2],
@@ -26,6 +37,9 @@ pub struct QCACell {
     pub clock_phase_shift: f64,
     pub dot_probability_distribution: Vec<f64>,
     pub label: Option<String>,
+    /// QCADesigner display mode of crossover and via cells (None: normal).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<CellMode>,
 }
 
 impl QCACellIndex {

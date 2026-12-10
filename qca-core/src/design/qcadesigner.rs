@@ -26,15 +26,16 @@
 //!   at the same height share one), with the dots placed where the layer's
 //!   cell architecture puts them.
 //!
-//! Crossover and vertical (via) cell modes are not modelled separately:
-//! they are imported as normal cells on their own layer, and exported cells
-//! are written in normal mode.
+//! Crossover and vertical (via) cell modes are kept on import and written
+//! back on export. As in QCADesigner, where they only change how a cell is
+//! drawn, they do not change the simulation: every cell interacts at the
+//! height of its layer.
 
 use crate::design::file::{QCADesign, SimulationModelSettings, SimulationSettings};
 use crate::objects::architecture::QCACellArchitecture;
 use crate::objects::cell::{
     dot_probability_distribution_to_polarization, polarization_to_dot_probability_distribution,
-    CellType, QCACell,
+    CellMode, CellType, QCACell,
 };
 use crate::objects::layer::QCALayer;
 use crate::objects::modality::LogicModality;
@@ -387,7 +388,6 @@ pub fn import_qcadesigner(text: &str) -> Result<QCADesignerImport, String> {
     let mut architectures: HashMap<String, QCACellArchitecture> = HashMap::new();
     // Geometry key -> architecture id.
     let mut architecture_ids: Vec<(String, String)> = Vec::new();
-    let mut special_modes = 0usize;
     let mut cell_layer_index = 0usize;
 
     for layer_block in design_block.children_named("QCADLayer") {
@@ -405,11 +405,13 @@ pub fn import_qcadesigner(text: &str) -> Result<QCADesignerImport, String> {
         // QCAForge layers of this QCADesigner layer, by architecture id.
         let mut layer_of_architecture: Vec<(String, usize)> = Vec::new();
         for cell_block in layer_block.children_named("QCADCell") {
-            if let Some(mode) = cell_block.prop("cell_options.mode") {
-                if mode != "QCAD_CELL_MODE_NORMAL" && mode != "TRUE" {
-                    special_modes += 1;
-                }
-            }
+            // QCADesigner 1.x wrote the mode as TRUE (normal) / FALSE
+            // (crossover).
+            let mode = match cell_block.prop("cell_options.mode") {
+                Some("QCAD_CELL_MODE_CROSSOVER") | Some("FALSE") => Some(CellMode::Crossover),
+                Some("QCAD_CELL_MODE_VERTICAL") => Some(CellMode::Vertical),
+                _ => None,
+            };
             let Some(cell) = parse_cell(cell_block, &mut warnings)? else {
                 continue;
             };
@@ -487,6 +489,7 @@ pub fn import_qcadesigner(text: &str) -> Result<QCADesignerImport, String> {
                     polarization,
                 ]),
                 label: cell.label,
+                mode,
             });
         }
     }
@@ -495,12 +498,6 @@ pub fn import_qcadesigner(text: &str) -> Result<QCADesignerImport, String> {
         return Err("The file contains no cells".into());
     }
     layers.retain(|l| !l.cells.is_empty());
-    if special_modes > 0 {
-        warnings.push(format!(
-            "{} crossover or vertical (via) cell(s) were imported as normal cells; cell layers are {} nm apart",
-            special_modes, QCADESIGNER_LAYER_SEPARATION
-        ));
-    }
     if architecture_ids.len() > 1 {
         warnings.push(format!(
             "The cells use {} different dot layouts; each got its own cell architecture and layer",
@@ -728,11 +725,16 @@ pub fn export_qcadesigner(design: &QCADesign) -> Result<QCADesignerExport, Strin
                 write_design_object(&mut out, x, y, cell_size, cell_size, color);
                 let _ = write!(
                     out,
-                    "cell_options.cxCell={:.6}\ncell_options.cyCell={:.6}\ncell_options.dot_diameter={:.6}\ncell_options.clock={}\ncell_options.mode=QCAD_CELL_MODE_NORMAL\ncell_function={}\nnumber_of_dots=4\n",
+                    "cell_options.cxCell={:.6}\ncell_options.cyCell={:.6}\ncell_options.dot_diameter={:.6}\ncell_options.clock={}\ncell_options.mode={}\ncell_function={}\nnumber_of_dots=4\n",
                     cell_size,
                     cell_size,
                     architecture.dot_diameter,
                     clock,
+                    match cell.mode {
+                        Some(CellMode::Crossover) => "QCAD_CELL_MODE_CROSSOVER",
+                        Some(CellMode::Vertical) => "QCAD_CELL_MODE_VERTICAL",
+                        None => "QCAD_CELL_MODE_NORMAL",
+                    },
                     function_name(cell.typ)
                 );
                 // Same rotation (degrees) the designer shows.

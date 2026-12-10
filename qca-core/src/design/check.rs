@@ -278,6 +278,7 @@ mod tests {
                     5 => Some("y".into()),
                     _ => None,
                 },
+                mode: None,
             });
         }
         design.layers.push(layer);

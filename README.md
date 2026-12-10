@@ -78,7 +78,8 @@ relaxation time 1 fs, time step 0.1 fs, Euler integration, 80 nm radius of
 effect, and the clock period of QCADesigner's 70 ps exhaustive simulation,
 70 ps / 2^(n+1) for n inputs); select the *Coherence vector* model to compare
 with QCADesigner's coherence vector engine.
-Crossover and vertical cell modes are imported as normal cells.
+Crossover and vertical (via) cell modes are kept and written back; as in
+QCADesigner, they do not change the simulation.
 
 ### Robustness sweeps
 
