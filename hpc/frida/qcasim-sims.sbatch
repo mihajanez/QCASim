@@ -22,6 +22,7 @@ set -euo pipefail
 LIST=${1:?usage: sbatch --array=0-<N-1> qcasim-sims.sbatch <list of .qcd files> [truth options]}
 shift
 HPC_DIR=${QCASIM_HPC_DIR:-${SLURM_SUBMIT_DIR:-$PWD}}
+[[ -f $HPC_DIR/qcasim-env.sh ]] || HPC_DIR=$HOME/QCASim/hpc/frida
 if [[ ! -f $HPC_DIR/qcasim-env.sh ]]; then
     echo "set QCASIM_HPC_DIR to the hpc/frida folder (or submit from it)" >&2
     exit 1
@@ -30,6 +31,10 @@ fi
 source "$HPC_DIR/qcasim-env.sh"
 BIN=$(qcasim_binary)
 export BIN
+
+# Several simulations run at the same time, so each uses one thread unless
+# RAYON_NUM_THREADS is set.
+export RAYON_NUM_THREADS=${RAYON_NUM_THREADS:-1}
 
 TASK=${SLURM_ARRAY_TASK_ID:-0}
 COUNT=${SLURM_ARRAY_TASK_COUNT:-1}

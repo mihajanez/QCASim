@@ -34,6 +34,8 @@ Robustness view                                                   qca-sim robust
 | `submit-campaign.sh` | submits many sweeps listed in a table, plus a job that collects their summaries |
 | `qcasim-sweep.sbatch`, `qcasim-merge.sbatch` | the job scripts used by `submit-sweep.sh` |
 | `qcasim-sims.sbatch` | plain `qca-sim sim` (and `truth`) for a list of designs, e.g. from `scripts/gen_designs.py` |
+| `qcasim-threads.sbatch` | times single simulations with 1, 2, 4, … threads (and checks that the results are identical) |
+| `compare-runs.py` | compares the run files of two campaigns point by point (correctness, truth tables, simulation time) |
 | `qcasim-env.sh` | common settings (where `qca-sim` comes from, container mode) |
 | `examples/` | example sweep configurations and campaign |
 
@@ -71,7 +73,7 @@ The release binaries are statically linked, so they run on every FRIDA node
 (x86_64 nodes and the aarch64 Grace-Hopper nodes `gh[1-2]`) without modules
 or containers. Alternatives:
 
-* `install.sh --version v0.2.0` pins a release (recommended for a study, so
+* `install.sh --version v1.4.0` pins a release (recommended for a study, so
   that every run uses the same QCACore version; the version is recorded in
   every run directory and in every `.qcs` file);
 * `install.sh --build` compiles the checked-out source in a Rust container
@@ -163,9 +165,18 @@ points k, k+N, k+2N, …), so the slowly converging variants near operating
 boundaries spread evenly over the tasks. A task's run time is roughly
 (points per task / CPUs) × (time per simulation); measure the time per
 simulation with a short run on `dev` first (`run.json` stores the simulation
-time of every point). Simulations of the wire take seconds, majority gates
-tens of seconds, and one simulation of the 66-cell ternary flip-flop with
-reset (18 input vectors) about half an hour on one core.
+time of every point). With QCASim 1.4.0, ICHA simulations of the ternary wire
+take a fraction of a second, majority gates a few seconds, and one simulation
+of the 66-cell ternary flip-flop with reset (18 input vectors) about a minute
+on one core (half an hour before 1.4.0, whose ICHA model computes only the
+ground state of each cell).
+
+**Threads.** A task's worker threads simulate different variants. A single
+simulation also uses several threads where its result does not depend on the
+order of the cell updates (simultaneous update order of the ICHA and bistable
+models, coherence vector model with at least 2048 cells); these share one
+thread pool of `RAYON_NUM_THREADS` threads (default: the CPUs of the task),
+and the results are identical for any number of threads.
 
 ## 5. Monitor, recover, collect
 
@@ -241,6 +252,23 @@ Each of the 8 tasks takes every 8th design and runs 32 simulations at a time;
 existing `.qcs` files are skipped, so the same command resumes an interrupted
 batch. With `export QCASIM_TRUTH=1` (and `qca-sim truth` options after the
 list, e.g. `-d Q:1`) the truth table of each result is written next to it.
+
+Each simulation runs on one thread (`RAYON_NUM_THREADS=1`), because the task
+runs many of them at the same time.
+
+**Scaling of one simulation.** `qcasim-threads.sbatch` simulates each design
+once per thread count inside one allocation and appends wall time,
+iterations and an MD5 of the simulated data to `threads.tsv`:
+
+```bash
+sbatch -p amd -c 64 --exclusive ~/QCASim/hpc/frida/qcasim-threads.sbatch \
+    $WORK/threads "1 2 4 8 16 32 64" design1.qcd design2.qcd
+```
+
+**Comparing campaigns.** `compare-runs.py <A> <B>` matches the sweeps of two
+campaign directories (or folders of run files) by name and reports, per
+sweep, the points whose correctness or truth table differ and the ratio of
+the simulation times, e.g. to check that two platforms or versions agree.
 
 A single simulation for testing:
 
