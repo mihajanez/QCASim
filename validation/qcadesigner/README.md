@@ -39,7 +39,7 @@ which the clocked pipeline holds only values computed from applied inputs
 | bistable | bistable, sequential cell order | 19 / 19 | 143 / 143 | 285 / 291 |
 | bistable | bistable, default random cell order | 18 / 19 | 141 / 143 | 278 / 291 |
 | coherence vector | coherence vector | 19 / 19 | 143 / 143 | 279 / 291 |
-| ICHA | coherence vector | 16 / 19 | 135 / 143 | 273 / 291 |
+| ICHA | coherence vector | 16 / 19 | 135 / 143 | 270 / 291 |
 
 * **Bistable.** With the settings of an imported design (QCADesigner's clock
   energies, clock waveform, radius of effect and relative permittivity, cells
