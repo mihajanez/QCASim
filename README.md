@@ -41,6 +41,13 @@ dissipated to the thermal bath, in total and per clock cycle.
 
 The number of threads of a simulation follows `RAYON_NUM_THREADS` (default: all cores).
 
+### Export traces
+
+```bash
+qca-sim export result.qcs -o result.csv   # spreadsheets and scripts
+qca-sim export result.qcs -o result.vcd   # waveform viewers (e.g. GTKWave)
+```
+
 ### Check a design
 
 ```bash

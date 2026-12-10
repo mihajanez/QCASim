@@ -1,6 +1,7 @@
 use crate::analyze_logic::{get_analyze_logic_subcommand, run_analyze_logic};
 use crate::check::{get_check_subcommand, run_check};
 use crate::convert::{get_convert_subcommand, run_convert};
+use crate::export::{get_export_subcommand, run_export};
 use crate::robustness::{get_robustness_subcommand, run_robustness};
 use crate::sim::{get_sim_subcommand, run_sim};
 use clap::builder::{PathBufValueParser, PossibleValuesParser};
@@ -13,6 +14,7 @@ use std::str::FromStr;
 mod analyze_logic;
 mod check;
 mod convert;
+mod export;
 mod robustness;
 mod sim;
 
@@ -26,6 +28,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .subcommand(get_robustness_subcommand())
         .subcommand(get_convert_subcommand())
         .subcommand(get_check_subcommand())
+        .subcommand(get_export_subcommand())
         .arg(
             Arg::new("log_file")
                 .short('l')
@@ -60,6 +63,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         Some(("robustness", matches)) => run_robustness(matches),
         Some(("convert", matches)) => run_convert(matches),
         Some(("check", matches)) => run_check(matches),
+        Some(("export", matches)) => run_export(matches),
         _ => Err("Invalid command".into()),
     }
 }
