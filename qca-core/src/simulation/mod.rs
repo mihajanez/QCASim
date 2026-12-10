@@ -164,7 +164,9 @@ fn run_simulation_internal(
             for index in &update_indices {
                 stable &= sim_model.calculate(index.clone());
             }
-            update_indices.sort();
+            if matches!(update_order, UpdateOrder::Reverse | UpdateOrder::Random) {
+                update_indices.sort();
+            }
 
             j += 1;
         }

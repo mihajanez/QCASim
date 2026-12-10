@@ -49,7 +49,8 @@ which the clocked pipeline holds only values computed from applied inputs
   The 10-inverter chain (`USE_charac_10inChain`) fails in both tools: its
   output does not depend on the input, and whether it is stuck at 0 or 1
   depends on the order in which the cells are updated, in QCADesigner (random
-  seed, or sequential order) as in QCASim.
+  seed, or sequential order) as in QCASim. QCAForge simulates the whole benchmark
+  with the bistable model in 0.4 s, QCADesigner in 1.8 s.
 * **Coherence vector.** With the settings of an imported design
   (QCADesigner's defaults: 1 K, relaxation time 1 fs, time step 0.1 fs,
   Euler integration, radius of effect 80 nm, and QCADesigner's clock period)

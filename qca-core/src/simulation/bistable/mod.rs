@@ -1,8 +1,5 @@
 use super::{CellType, QCACellArchitecture, SimulationModelTrait};
-use crate::objects::cell::{
-    dot_probability_distribution_to_polarization, polarization_to_dot_probability_distribution,
-    QCACell, QCACellIndex,
-};
+use crate::objects::cell::{polarization_to_dot_probability_distribution, QCACell, QCACellIndex};
 use crate::objects::layer::QCALayer;
 use crate::simulation::model::{
     ClockGeneratorSettingsTrait, ClockWaveform, SimulationModelSettingsTrait, UpdateOrder,
@@ -10,30 +7,116 @@ use crate::simulation::model::{
 use crate::simulation::settings::{InputDescriptor, OptionsEntry, OptionsList};
 use serde::{Deserialize, Serialize};
 use serde_inline_default::serde_inline_default;
-use std::{
-    collections::{BTreeMap, HashMap},
-    mem,
-};
+use std::collections::HashMap;
+
+/// Largest number of polarization components of a cell (eight-dot cells).
+const MAX_COMPONENTS: usize = 2;
 
 struct BistableNeighbor {
-    cell_index: QCACellIndex,
-    // kink_energy[k][l] is the coupling between this cell's polarization
-    // component k and the neighbor's polarization component l.
-    kink_energy: Vec<Vec<f64>>,
+    /// Offset of the neighbour's polarization components in the
+    /// polarization arrays.
+    polarization_offset: usize,
+    /// Number of polarization components of the neighbour.
+    components: usize,
+    /// Coupling between this cell's polarization component k and the
+    /// neighbour's component l, at `k * components + l`.
+    kink_energy: Vec<f64>,
+}
+
+/// State and couplings of one cell. Every cell of the design has a slot;
+/// the states of all slots are stored in flat arrays (`distribution`,
+/// `polarization`), so that an update allocates nothing.
+struct BistableSlot {
+    /// Normal and output cells are simulated; input and fixed cells are not.
+    simulated: bool,
+    /// Index of the input, for input cells.
+    input: Option<usize>,
+    components: usize,
+    /// Offset of the cell's polarization components in the polarization
+    /// arrays (`components` values).
+    polarization_offset: usize,
+    /// Offset of the cell's dot occupancies in `distribution` (4 values per
+    /// component).
+    distribution_offset: usize,
+    clock_index: usize,
+    neighbours: Vec<BistableNeighbor>,
+    /// The cell and all its neighbours have a single polarization component.
+    two_state: bool,
+    /// For two-state cells: the polarization offset and the kink energy of
+    /// every neighbour, in the order of `neighbours`.
+    two_state_terms: Vec<(usize, f64)>,
 }
 
 pub struct BistableModel {
     clock_states: [f64; 4],
-    input_states: Vec<f64>,
-    index_cells_static_map: BTreeMap<QCACellIndex, QCACell>,
-    index_cells_read_map: BTreeMap<QCACellIndex, QCACell>,
-    index_cells_write_map: BTreeMap<QCACellIndex, QCACell>,
-    cell_input_map: BTreeMap<QCACellIndex, usize>,
-    layer_map: HashMap<usize, QCALayer>,
-    cell_architectures_map: HashMap<String, QCACellArchitecture>,
-    neighborhood_map: BTreeMap<QCACellIndex, Vec<BistableNeighbor>>,
+    /// Slot of every cell, by layer and cell index.
+    slot_index: Vec<Vec<usize>>,
+    slots: Vec<BistableSlot>,
+    /// Slots of the input cells.
+    input_slots: Vec<usize>,
+    /// Dot occupancies of every cell (the state the model iterates).
+    distribution: Vec<f64>,
+    /// Polarizations of every cell, derived from `distribution`.
+    polarization: Vec<f64>,
+    /// Polarizations at the start of the current iteration (read by the
+    /// simultaneous update order).
+    previous_polarization: Vec<f64>,
     model_settings: BistableModelSettings,
     clock_settings: BistableClockGeneratorSettings,
+}
+
+/// Polarization of a cell from its dot occupancies, as
+/// `dot_probability_distribution_to_polarization` computes it, without
+/// allocating.
+fn distribution_to_polarization(arr: &[f64], out: &mut [f64]) {
+    let sum = arr.iter().sum::<f64>();
+    if (sum - 2.0).abs() > 1e-6 {
+        panic!(
+            "Dot probability distribution sum should always be 2.0 and not: {:?}",
+            sum
+        );
+    }
+    match arr.len() {
+        4 => out[0] = ((arr[0] + arr[2]) - (arr[1] + arr[3])) / sum,
+        8 => {
+            out[0] = ((arr[1] + arr[5]) - (arr[3] + arr[7])) / sum;
+            out[1] = ((arr[0] + arr[4]) - (arr[2] + arr[6])) / sum;
+        }
+        _ => panic!(
+            "Unsupported dot probability distribution length: {}",
+            arr.len()
+        ),
+    }
+}
+
+/// Dot occupancies of a cell from its polarization, as
+/// `polarization_to_dot_probability_distribution` computes them, without
+/// allocating.
+fn polarization_to_distribution(polarization: &[f64], out: &mut [f64]) {
+    let sum = polarization.iter().map(|x| x.abs()).sum::<f64>();
+    if sum > 1.0 {
+        panic!(
+            "Polarization sum abs value cannot be larger than 1.0: {:?}",
+            polarization
+        );
+    }
+    match polarization.len() {
+        1 => {
+            let offset = (1.0 - sum) / 2.0;
+            let p1 = 0.0f64.max(polarization[0]) + offset;
+            let p_neg1 = 0.0f64.max(-polarization[0]) + offset;
+            out.copy_from_slice(&[p1, p_neg1, p1, p_neg1]);
+        }
+        2 => {
+            let offset = (1.0 - sum) / 4.0;
+            let p1 = 0.0f64.max(polarization[0]) + offset;
+            let p_neg1 = 0.0f64.max(-polarization[0]) + offset;
+            let p2 = 0.0f64.max(polarization[1]) + offset;
+            let p_neg2 = 0.0f64.max(-polarization[1]) + offset;
+            out.copy_from_slice(&[p2, p1, p_neg2, p_neg1, p2, p1, p_neg2, p_neg1]);
+        }
+        _ => panic!("Unsupported polarization length: {}", polarization.len()),
+    }
 }
 
 #[serde_inline_default]
@@ -151,14 +234,12 @@ impl BistableModel {
     pub fn new() -> Self {
         BistableModel {
             clock_states: [0.0, 0.0, 0.0, 0.0],
-            input_states: vec![],
-            index_cells_static_map: BTreeMap::new(),
-            index_cells_read_map: BTreeMap::new(),
-            index_cells_write_map: BTreeMap::new(),
-            cell_input_map: BTreeMap::new(),
-            layer_map: HashMap::new(),
-            cell_architectures_map: HashMap::new(),
-            neighborhood_map: BTreeMap::new(),
+            slot_index: vec![],
+            slots: vec![],
+            input_slots: vec![],
+            distribution: vec![],
+            polarization: vec![],
+            previous_polarization: vec![],
             model_settings: BistableModelSettings::new(),
             clock_settings: BistableClockGeneratorSettings::new(),
         }
@@ -565,179 +646,221 @@ impl SimulationModelTrait for BistableModel {
         layers: Box<Vec<QCALayer>>,
         qca_architetures_map: HashMap<String, QCACellArchitecture>,
     ) {
-        self.index_cells_static_map.clear();
-        self.index_cells_read_map.clear();
-        self.cell_input_map.clear();
-        self.layer_map.clear();
-        self.cell_architectures_map = qca_architetures_map;
-
-        let mut input_count = 0;
-        layers.iter().enumerate().for_each(|(i, layer)| {
-            self.layer_map.insert(i, layer.clone());
-            layer.cells.iter().enumerate().for_each(|(j, cell)| {
-                let cell_index = QCACellIndex::new(i, j);
-                match cell.typ {
-                    CellType::Input | CellType::Fixed => {
-                        self.index_cells_static_map
-                            .insert(cell_index.clone(), cell.clone());
-                        if cell.typ == CellType::Input {
-                            self.cell_input_map.insert(cell_index.clone(), input_count);
-                            input_count += 1;
-                        }
-                    }
-                    CellType::Normal | CellType::Output => {
-                        self.index_cells_read_map
-                            .insert(cell_index.clone(), cell.clone());
-                    }
-                }
-            })
-        });
-        self.index_cells_write_map = self.index_cells_read_map.clone();
+        self.slot_index.clear();
+        self.slots.clear();
+        self.input_slots.clear();
+        self.distribution.clear();
+        self.polarization.clear();
 
         let permitivity = self.model_settings.relative_permitivity;
         let radius = self.model_settings.neighborhood_radius;
 
-        let all_cells_iter = self
-            .index_cells_static_map
-            .iter()
-            .chain(self.index_cells_read_map.iter());
-
-        let mut neighborhood_map: BTreeMap<QCACellIndex, Vec<BistableNeighbor>> = BTreeMap::new();
-
-        all_cells_iter.clone().for_each(|(index_i, cell_i)| {
-            let arch_i =
-                &self.cell_architectures_map[&self.layer_map[&index_i.layer].cell_architecture_id];
-            let num_components_i = arch_i.dot_count as usize / 4;
-            let z_i = self.layer_map[&index_i.layer].z_position;
-
-            all_cells_iter.clone().for_each(|(index_j, cell_j)| {
-                let z_j = self.layer_map[&index_j.layer].z_position;
-                if index_i == index_j
-                    || BistableModel::cell_distance(cell_i, z_i, cell_j, z_j) > radius
-                {
-                    return;
+        // One slot per cell, in layer and cell order. The neighbours of a
+        // cell are listed with the input and fixed cells first, then the
+        // simulated cells, each group in layer and cell order; the effective
+        // field sums them in this order.
+        struct Entry<'a> {
+            cell: &'a QCACell,
+            z: f64,
+            architecture: &'a QCACellArchitecture,
+            slot: usize,
+        }
+        let mut fixed = vec![];
+        let mut simulated = vec![];
+        let mut input_count = 0;
+        for layer in layers.iter() {
+            let architecture = &qca_architetures_map[&layer.cell_architecture_id];
+            let components = architecture.dot_count as usize / 4;
+            let mut layer_slots = Vec::with_capacity(layer.cells.len());
+            for cell in &layer.cells {
+                let slot = self.slots.len();
+                let is_simulated = matches!(cell.typ, CellType::Normal | CellType::Output);
+                let input = if cell.typ == CellType::Input {
+                    input_count += 1;
+                    Some(input_count - 1)
+                } else {
+                    None
+                };
+                let polarization_offset = self.polarization.len();
+                let distribution_offset = self.distribution.len();
+                self.distribution
+                    .extend_from_slice(&cell.dot_probability_distribution);
+                self.polarization.extend(vec![0.0; components]);
+                distribution_to_polarization(
+                    &self.distribution[distribution_offset..],
+                    &mut self.polarization[polarization_offset..],
+                );
+                self.slots.push(BistableSlot {
+                    simulated: is_simulated,
+                    input,
+                    components,
+                    polarization_offset,
+                    distribution_offset,
+                    clock_index: (cell.clock_phase_shift.rem_euclid(360.0) / 90.0) as usize,
+                    neighbours: vec![],
+                    two_state: false,
+                    two_state_terms: vec![],
+                });
+                if input.is_some() {
+                    self.input_slots.push(slot);
                 }
+                let entry = Entry {
+                    cell,
+                    z: layer.z_position,
+                    architecture,
+                    slot,
+                };
+                if is_simulated {
+                    simulated.push(entry);
+                } else {
+                    fixed.push(entry);
+                }
+                layer_slots.push(slot);
+            }
+            self.slot_index.push(layer_slots);
+        }
+        self.previous_polarization = self.polarization.clone();
 
-                let arch_j = &self.cell_architectures_map
-                    [&self.layer_map[&index_j.layer].cell_architecture_id];
-                let num_components_j = arch_j.dot_count as usize / 4;
-
-                let kink_energy: Vec<Vec<f64>> = (0..num_components_i)
-                    .map(|k| {
-                        (0..num_components_j)
-                            .map(|l| {
-                                BistableModel::determine_kink_energy(
-                                    (cell_i, z_i),
-                                    arch_i,
-                                    k,
-                                    (cell_j, z_j),
-                                    arch_j,
-                                    l,
-                                    permitivity,
-                                )
-                            })
-                            .collect()
-                    })
+        let all: Vec<&Entry> = fixed.iter().chain(simulated.iter()).collect();
+        for entry_i in &simulated {
+            let components_i = entry_i.architecture.dot_count as usize / 4;
+            let mut neighbours = vec![];
+            for entry_j in &all {
+                if entry_i.slot == entry_j.slot
+                    || BistableModel::cell_distance(
+                        entry_i.cell,
+                        entry_i.z,
+                        entry_j.cell,
+                        entry_j.z,
+                    ) > radius
+                {
+                    continue;
+                }
+                let components_j = entry_j.architecture.dot_count as usize / 4;
+                let mut kink_energy = Vec::with_capacity(components_i * components_j);
+                for k in 0..components_i {
+                    for l in 0..components_j {
+                        kink_energy.push(BistableModel::determine_kink_energy(
+                            (entry_i.cell, entry_i.z),
+                            entry_i.architecture,
+                            k,
+                            (entry_j.cell, entry_j.z),
+                            entry_j.architecture,
+                            l,
+                            permitivity,
+                        ));
+                    }
+                }
+                neighbours.push(BistableNeighbor {
+                    polarization_offset: self.slots[entry_j.slot].polarization_offset,
+                    components: components_j,
+                    kink_energy,
+                });
+            }
+            let slot = &mut self.slots[entry_i.slot];
+            slot.two_state = components_i == 1 && neighbours.iter().all(|n| n.components == 1);
+            if slot.two_state {
+                slot.two_state_terms = neighbours
+                    .iter()
+                    .map(|n| (n.polarization_offset, n.kink_energy[0]))
                     .collect();
-
-                neighborhood_map
-                    .entry(index_i.clone())
-                    .or_insert_with(Vec::new)
-                    .push(BistableNeighbor {
-                        cell_index: index_j.clone(),
-                        kink_energy,
-                    });
-            });
-        });
-
-        self.neighborhood_map = neighborhood_map;
+            }
+            slot.neighbours = neighbours;
+        }
     }
 
     fn pre_calculate(&mut self, clock_states: &[f64; 4], input_states: &Vec<f64>) {
-        self.clock_states = clock_states.clone();
-        self.input_states = input_states.clone();
-        mem::swap(
-            &mut self.index_cells_read_map,
-            &mut self.index_cells_write_map,
-        );
-        self.index_cells_write_map = self.index_cells_read_map.clone();
-
-        let layer_map = &self.layer_map;
-        let cell_architectures_map = &self.cell_architectures_map;
-        let cell_input_map = &self.cell_input_map;
-
-        self.index_cells_static_map
-            .iter_mut()
-            .for_each(|(index, cell)| {
-                if cell.typ == CellType::Input {
-                    let layer = layer_map.get(&index.layer).unwrap();
-                    let architecture = cell_architectures_map
-                        .get(&layer.cell_architecture_id)
-                        .unwrap();
-                    let num_components = architecture.dot_count as usize / 4;
-
-                    let input_index = *cell_input_map.get(index).unwrap();
-                    let input = input_states[(num_components * input_index)
-                        ..(num_components * input_index + num_components)]
-                        .to_vec();
-                    cell.dot_probability_distribution =
-                        polarization_to_dot_probability_distribution(&input);
-                }
-            });
+        self.clock_states = *clock_states;
+        for &s in &self.input_slots {
+            let slot = &self.slots[s];
+            if let Some(input) = slot.input {
+                let n = slot.components;
+                let distribution = &mut self.distribution
+                    [slot.distribution_offset..slot.distribution_offset + 4 * n];
+                polarization_to_distribution(&input_states[n * input..n * input + n], distribution);
+                distribution_to_polarization(
+                    distribution,
+                    &mut self.polarization[slot.polarization_offset..slot.polarization_offset + n],
+                );
+            }
+        }
+        // The simultaneous update order reads the states of the previous
+        // iteration.
+        if self.model_settings.get_update_order() == UpdateOrder::Simultaneous {
+            self.previous_polarization
+                .copy_from_slice(&self.polarization);
+        }
     }
 
     fn calculate(&mut self, cell_ind: QCACellIndex) -> bool {
-        let cell_options = self.index_cells_write_map.get(&cell_ind);
-        if cell_options.is_none() {
+        let slot = &self.slots[self.slot_index[cell_ind.layer][cell_ind.cell]];
+        if !slot.simulated {
             return true;
         }
-        let mut cell = cell_options.unwrap().clone();
-
-        let layer = self.layer_map.get(&cell_ind.layer).unwrap();
-        let architecture = self
-            .cell_architectures_map
-            .get(&layer.cell_architecture_id)
-            .unwrap();
-        let num_components = architecture.dot_count as usize / 4;
-
-        let mut effective_field = vec![0.0; num_components];
+        let num_components = slot.components;
 
         // In-place orders see the states already updated in this iteration;
         // the simultaneous update sees only those of the previous iteration.
         let neighbour_states =
             if self.model_settings.get_update_order() == UpdateOrder::Simultaneous {
-                &self.index_cells_read_map
+                &self.previous_polarization
             } else {
-                &self.index_cells_write_map
+                &self.polarization
             };
-        if let Some(neighbors) = self.neighborhood_map.get(&cell_ind) {
-            for neighbour in neighbors {
-                let neighbour_cell = {
-                    if let Some(neighbour_cell) = neighbour_states.get(&neighbour.cell_index) {
-                        neighbour_cell
-                    } else if let Some(neighbour_cell) =
-                        self.index_cells_static_map.get(&neighbour.cell_index)
-                    {
-                        neighbour_cell
-                    } else {
-                        panic!("Unknown neighbour");
-                    }
-                };
-                let neighbour_polarization = dot_probability_distribution_to_polarization(
-                    &neighbour_cell.dot_probability_distribution,
-                );
-
+        let clock_value = 2.0 * self.clock_states[slot.clock_index];
+        if slot.two_state {
+            // Two-state cells (the common case): the same arithmetic as the
+            // general path below, specialised to one component.
+            let mut field = 0.0;
+            for &(offset, kink_energy) in &slot.two_state_terms {
+                field += kink_energy * neighbour_states[offset];
+            }
+            let polar_math = field / clock_value;
+            let l1 = polar_math.abs();
+            let saturated_l1 = if l1 > 1000.0 {
+                1.0 - 1e-9
+            } else if l1 < 0.001 {
+                l1
+            } else {
+                l1 / f64::sqrt(1.0 + l1 * l1)
+            };
+            let new_polarization = if l1 > 0.0 {
+                polar_math.signum() * saturated_l1
+            } else {
+                0.0
+            };
+            let offset = (1.0 - new_polarization.abs()) / 2.0;
+            let p1 = 0.0f64.max(new_polarization) + offset;
+            let p_neg1 = 0.0f64.max(-new_polarization) + offset;
+            let new_distribution = [p1, p_neg1, p1, p_neg1];
+            let distribution_offset = slot.distribution_offset;
+            let polarization_offset = slot.polarization_offset;
+            let distribution = &mut self.distribution[distribution_offset..distribution_offset + 4];
+            let tolerance = self.model_settings.convergence_tolerance;
+            // (written as in the general path, so that a NaN counts as stable there too)
+            let stable =
+                (0..4).all(|i| !((new_distribution[i] - distribution[i]).abs() > tolerance));
+            distribution.copy_from_slice(&new_distribution);
+            distribution_to_polarization(
+                distribution,
+                &mut self.polarization[polarization_offset..polarization_offset + 1],
+            );
+            return stable;
+        }
+        let mut effective_field = [0.0; MAX_COMPONENTS];
+        {
+            for neighbour in &slot.neighbours {
+                let offset = neighbour.polarization_offset;
+                let neighbour_polarization =
+                    &neighbour_states[offset..offset + neighbour.components];
                 for k in 0..num_components {
-                    for l in 0..neighbour_polarization.len() {
-                        effective_field[k] +=
-                            neighbour.kink_energy[k][l] * neighbour_polarization[l];
+                    for l in 0..neighbour.components {
+                        effective_field[k] += neighbour.kink_energy[k * neighbour.components + l]
+                            * neighbour_polarization[l];
                     }
                 }
             }
         }
-
-        let clock_index = (cell.clock_phase_shift.rem_euclid(360.0) / 90.0) as usize;
-        let clock_value = 2.0 * self.clock_states[clock_index];
 
         // The components together share a single charge budget (the sum of
         // their magnitudes cannot exceed 1.0, enforced by
@@ -760,7 +883,11 @@ impl SimulationModelTrait for BistableModel {
         // near-tied field still ends up weakly polarized rather than
         // snapping hard to a coin flip), then apply all of that saturated
         // magnitude to the single dominant component and zero the rest.
-        let polar_math: Vec<f64> = effective_field.iter().map(|f| f / clock_value).collect();
+        let mut polar_math = [0.0; MAX_COMPONENTS];
+        for k in 0..num_components {
+            polar_math[k] = effective_field[k] / clock_value;
+        }
+        let polar_math = &polar_math[..num_components];
         let l1: f64 = polar_math.iter().map(|v| v.abs()).sum();
 
         let saturated_l1 = if l1 > 1000.0 {
@@ -771,7 +898,7 @@ impl SimulationModelTrait for BistableModel {
             l1 / f64::sqrt(1.0 + l1 * l1)
         };
 
-        let mut new_polarization = vec![0.0; num_components];
+        let mut new_polarization = [0.0; MAX_COMPONENTS];
         if l1 > 0.0 {
             let (dominant, &dominant_value) = polar_math
                 .iter()
@@ -781,33 +908,34 @@ impl SimulationModelTrait for BistableModel {
             new_polarization[dominant] = dominant_value.signum() * saturated_l1;
         }
 
-        let new_dot_probability = polarization_to_dot_probability_distribution(&new_polarization);
+        let mut new_distribution = [0.0; 4 * MAX_COMPONENTS];
+        let new_distribution = &mut new_distribution[..4 * num_components];
+        polarization_to_distribution(&new_polarization[..num_components], new_distribution);
+        let distribution_offset = slot.distribution_offset;
+        let polarization_offset = slot.polarization_offset;
+        let distribution =
+            &mut self.distribution[distribution_offset..distribution_offset + 4 * num_components];
         let mut stable = true;
-        for i in 0..new_dot_probability.len() {
-            if (new_dot_probability[i] - cell.dot_probability_distribution[i]).abs()
+        for i in 0..new_distribution.len() {
+            if (new_distribution[i] - distribution[i]).abs()
                 > self.model_settings.convergence_tolerance
             {
                 stable = false;
             }
         }
-        cell.dot_probability_distribution = new_dot_probability;
-
-        self.index_cells_write_map.insert(cell_ind, cell);
+        distribution.copy_from_slice(new_distribution);
+        distribution_to_polarization(
+            distribution,
+            &mut self.polarization[polarization_offset..polarization_offset + num_components],
+        );
 
         stable
     }
 
     fn get_states(&self, cell_ind: &QCACellIndex) -> Vec<f64> {
-        if let Some(c) = self.index_cells_write_map.get(cell_ind) {
-            return c.dot_probability_distribution.clone();
-        }
-        if let Some(c) = self.index_cells_read_map.get(cell_ind) {
-            return c.dot_probability_distribution.clone();
-        }
-        if let Some(c) = self.index_cells_static_map.get(cell_ind) {
-            return c.dot_probability_distribution.clone();
-        }
-        panic!("Cell not found");
+        let slot = &self.slots[self.slot_index[cell_ind.layer][cell_ind.cell]];
+        self.distribution[slot.distribution_offset..slot.distribution_offset + 4 * slot.components]
+            .to_vec()
     }
 }
 
