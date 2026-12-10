@@ -150,6 +150,12 @@ pub fn get_robustness_subcommand() -> Command {
                         .long("header")
                         .help("Print a header line first")
                         .action(ArgAction::SetTrue),
+                )
+                .arg(
+                    Arg::new("per_x")
+                        .long("per-x")
+                        .help("Print one line per value of the first axis, over all values of the second (e.g. the Monte Carlo samples of a defect level): points, fully correct points, their fraction (yield) with its 95 % Wilson interval, mean accuracy")
+                        .action(ArgAction::SetTrue),
                 ),
         )
         .subcommand(
@@ -665,7 +671,58 @@ fn merge(m: &ArgMatches) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// 95 % Wilson score interval of a binomial proportion.
+fn wilson_interval(successes: usize, n: usize) -> (f64, f64) {
+    if n == 0 {
+        return (f64::NAN, f64::NAN);
+    }
+    let z = 1.959_963_984_540_054;
+    let n = n as f64;
+    let p = successes as f64 / n;
+    let centre = (p + z * z / (2.0 * n)) / (1.0 + z * z / n);
+    let half = z * (p * (1.0 - p) / n + z * z / (4.0 * n * n)).sqrt() / (1.0 + z * z / n);
+    ((centre - half).max(0.0), (centre + half).min(1.0))
+}
+
+fn summary_per_x(m: &ArgMatches) -> Result<(), Box<dyn Error>> {
+    if m.get_flag("header") {
+        println!("name\tx\tpoints\tfully_correct\tyield\tyield_low\tyield_high\tmean_accuracy\tunconverged_points");
+    }
+    for file in m.get_many::<PathBuf>("inputs").unwrap() {
+        let run = RobustnessRun::from_json(&fs::read_to_string(file)?)
+            .map_err(|e| format!("{}: {}", file.display(), e))?;
+        let mut by_x: std::collections::BTreeMap<
+            usize,
+            Vec<&qca_core::analysis::robustness::SweepPoint>,
+        > = std::collections::BTreeMap::new();
+        for point in &run.points {
+            by_x.entry(point.ix).or_default().push(point);
+        }
+        for points in by_x.values() {
+            let accuracies: Vec<f64> = points.iter().filter_map(|p| p.accuracy).collect();
+            let correct = accuracies.iter().filter(|a| **a >= 1.0 - 1e-9).count();
+            let (low, high) = wilson_interval(correct, accuracies.len());
+            println!(
+                "{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}",
+                run.name,
+                points[0].x,
+                accuracies.len(),
+                correct,
+                correct as f64 / accuracies.len().max(1) as f64,
+                low,
+                high,
+                accuracies.iter().sum::<f64>() / accuracies.len().max(1) as f64,
+                points.iter().filter(|p| p.unconverged_samples > 0).count()
+            );
+        }
+    }
+    Ok(())
+}
+
 fn summary(m: &ArgMatches) -> Result<(), Box<dyn Error>> {
+    if m.get_flag("per_x") {
+        return summary_per_x(m);
+    }
     if m.get_flag("header") {
         println!(
             "name\tpoints\tgrid\tmissing\terrors\tfully_correct\tmean_accuracy\tmin_accuracy\tsimulation_core_hours\twall_s\tslices\tfile"
@@ -748,6 +805,14 @@ fn plan(m: &ArgMatches) -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wilson_interval_brackets_the_proportion() {
+        let (low, high) = wilson_interval(8, 10);
+        assert!(low < 0.8 && 0.8 < high);
+        assert!((low - 0.4902).abs() < 1e-3 && (high - 0.9433).abs() < 1e-3);
+        assert!((wilson_interval(10, 10).1 - 1.0).abs() < 1e-12);
+    }
 
     #[test]
     fn ranges_expand_inclusively() {

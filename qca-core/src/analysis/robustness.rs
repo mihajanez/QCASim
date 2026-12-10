@@ -57,9 +57,31 @@ enum SweepTarget {
     DotRadius,
     DotDiameter,
     LayerZ(usize),
-    CellOffset { label: String, axis: usize },
+    CellOffset {
+        label: String,
+        axis: usize,
+    },
     Model(String),
     Clock(String),
+    /// Random fabrication defects of the simulated cells (Monte Carlo).
+    Defect(DefectKind),
+}
+
+/// Random defects applied to the normal and output cells of a variant; the
+/// input and fixed cells, which model the circuit's environment, stay in
+/// place. Every cell draws its own random numbers from the sample seed, so
+/// that a sample keeps its pattern of defects when their size is swept
+/// (common random numbers: smooth failure curves).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum DefectKind {
+    /// Standard deviation [nm] of a Gaussian displacement in each of x and y.
+    Displacement,
+    /// Standard deviation [degrees] of a Gaussian rotation.
+    Rotation,
+    /// Probability that a normal cell is missing.
+    Missing,
+    /// Index of the Monte Carlo sample (the seed of its random numbers).
+    Seed,
 }
 
 impl FromStr for SweepTarget {
@@ -71,6 +93,13 @@ impl FromStr for SweepTarget {
         match group {
             "model" if !name.is_empty() => Ok(SweepTarget::Model(name.to_string())),
             "clock" if !name.is_empty() => Ok(SweepTarget::Clock(name.to_string())),
+            "defects" => match name {
+                "displacement" => Ok(SweepTarget::Defect(DefectKind::Displacement)),
+                "rotation" => Ok(SweepTarget::Defect(DefectKind::Rotation)),
+                "missing" => Ok(SweepTarget::Defect(DefectKind::Missing)),
+                "seed" => Ok(SweepTarget::Defect(DefectKind::Seed)),
+                _ => Err(invalid()),
+            },
             "geometry" => {
                 let (name, arg) = match name.split_once(':') {
                     Some((name, arg)) => (name, Some(arg)),
@@ -200,7 +229,7 @@ fn get_parameter(design: &QCADesign, target: &SweepTarget) -> Result<f64, String
             .get(*layer)
             .map(|layer| layer.z_position)
             .ok_or_else(|| format!("Layer {} does not exist", layer)),
-        SweepTarget::CellOffset { .. } => Ok(0.0),
+        SweepTarget::CellOffset { .. } | SweepTarget::Defect(_) => Ok(0.0),
         SweepTarget::Model(key) | SweepTarget::Clock(key) => {
             let model_id = selected_model_id(design)?;
             let settings = design
@@ -281,6 +310,8 @@ fn set_parameter(design: &mut QCADesign, target: &SweepTarget, value: f64) -> Re
                 return Err(format!("No cell is labelled '{}'", label));
             }
         }
+        // Applied together, after all other parameters (create_variant).
+        SweepTarget::Defect(_) => {}
         SweepTarget::Model(key) | SweepTarget::Clock(key) => {
             let clock = matches!(target, SweepTarget::Clock(_));
             let model_id = selected_model_id(design)?;
@@ -317,10 +348,88 @@ fn create_variant(
     let mut design = clone_design(nominal)?;
     let mut ordered: Vec<&(&SweepTarget, f64)> = assignments.iter().collect();
     ordered.sort_by_key(|(target, _)| **target != SweepTarget::CellSize);
-    for (target, value) in ordered {
+    for (target, value) in &ordered {
         set_parameter(&mut design, target, *value)?;
     }
+    let defect = |kind: DefectKind| {
+        ordered
+            .iter()
+            .find(|(target, _)| **target == SweepTarget::Defect(kind))
+            .map_or(0.0, |(_, value)| *value)
+    };
+    apply_defects(
+        &mut design,
+        defect(DefectKind::Displacement),
+        defect(DefectKind::Rotation),
+        defect(DefectKind::Missing),
+        defect(DefectKind::Seed),
+    )?;
     Ok(design)
+}
+
+/// Uniform random number in (0, 1) for one cell and stream of a sample
+/// (SplitMix64 of the combined indices).
+fn defect_uniform(seed: u64, layer: usize, cell: usize, stream: u64) -> f64 {
+    let mut z = seed
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add((layer as u64) << 40)
+        .wrapping_add((cell as u64) << 8)
+        .wrapping_add(stream);
+    for _ in 0..2 {
+        z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+    }
+    ((z >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+}
+
+/// Standard normal random number (Box-Muller) for one cell and stream.
+fn defect_normal(seed: u64, layer: usize, cell: usize, stream: u64) -> f64 {
+    let u1 = defect_uniform(seed, layer, cell, 2 * stream);
+    let u2 = defect_uniform(seed, layer, cell, 2 * stream + 1);
+    (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+}
+
+/// Applies random defects (see `DefectKind`) to the normal and output cells.
+fn apply_defects(
+    design: &mut QCADesign,
+    displacement: f64,
+    rotation: f64,
+    missing: f64,
+    seed: f64,
+) -> Result<(), String> {
+    if displacement < 0.0 || rotation < 0.0 {
+        return Err("Defect standard deviations must not be negative".into());
+    }
+    if !(0.0..=1.0).contains(&missing) {
+        return Err("The probability of a missing cell must lie between 0 and 1".into());
+    }
+    if displacement == 0.0 && rotation == 0.0 && missing == 0.0 {
+        return Ok(());
+    }
+    let seed = seed.round().max(0.0) as u64;
+    for (l, layer) in design.layers.iter_mut().enumerate() {
+        let mut kept = Vec::with_capacity(layer.cells.len());
+        for (c, mut cell) in std::mem::take(&mut layer.cells).into_iter().enumerate() {
+            if !matches!(cell.typ, CellType::Normal | CellType::Output) {
+                kept.push(cell);
+                continue;
+            }
+            if cell.typ == CellType::Normal
+                && missing > 0.0
+                && defect_uniform(seed, l, c, 100) < missing
+            {
+                continue;
+            }
+            cell.position[0] += displacement * defect_normal(seed, l, c, 0);
+            cell.position[1] += displacement * defect_normal(seed, l, c, 1);
+            cell.rotation += rotation * defect_normal(seed, l, c, 2);
+            kept.push(cell);
+        }
+        layer.cells = kept;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1709,6 +1818,7 @@ pub fn merge_runs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::objects::cell::QCACell;
 
     fn row(values: &str) -> Vec<Option<char>> {
         values
@@ -2141,6 +2251,47 @@ mod tests {
         assert_eq!(config.num_points(), 10);
         assert_eq!(slice_sizes(&config, 3), vec![4, 3, 3]);
         assert_eq!(slice_sizes(&config, 16).iter().sum::<usize>(), 10);
+    }
+
+    #[test]
+    fn defects_are_reproducible_and_scale_with_their_size() {
+        let design = load_example("line.qcd");
+        let target = |id: &str| id.parse::<SweepTarget>().unwrap();
+        let (displacement, seed) = (target("defects.displacement"), target("defects.seed"));
+        let variant = |sigma: f64, sample: f64| {
+            create_variant(&design, &[(&displacement, sigma), (&seed, sample)]).unwrap()
+        };
+        let a = variant(1.0, 3.0);
+        let b = variant(1.0, 3.0);
+        let c = variant(2.0, 3.0);
+        let d = variant(1.0, 4.0);
+        let cells = |v: &QCADesign| v.layers[0].cells.clone();
+        let (nominal, a, b, c, d) = (cells(&design), cells(&a), cells(&b), cells(&c), cells(&d));
+        let mut moved = 0;
+        for i in 0..nominal.len() {
+            assert_eq!(a[i].position, b[i].position);
+            let shift = |v: &Vec<QCACell>| {
+                [
+                    v[i].position[0] - nominal[i].position[0],
+                    v[i].position[1] - nominal[i].position[1],
+                ]
+            };
+            if matches!(nominal[i].typ, CellType::Input | CellType::Fixed) {
+                assert_eq!(shift(&a), [0.0, 0.0]);
+                continue;
+            }
+            moved += 1;
+            // Common random numbers: twice the size, twice the shift.
+            assert!((shift(&c)[0] - 2.0 * shift(&a)[0]).abs() < 1e-9);
+            assert!(shift(&a) != shift(&d));
+        }
+        assert!(moved > 0);
+        assert!(create_variant(&design, &[(&target("defects.missing"), 1.5)]).is_err());
+        let all_missing = create_variant(&design, &[(&target("defects.missing"), 1.0)]).unwrap();
+        assert!(all_missing.layers[0]
+            .cells
+            .iter()
+            .all(|c| c.typ != CellType::Normal));
     }
 
     fn line_sweep_config(slice: Option<SweepSlice>) -> RobustnessConfig {

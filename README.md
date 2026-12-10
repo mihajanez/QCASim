@@ -93,6 +93,21 @@ qca-sim robustness merge parts -o run.json
 qca-sim robustness summary --header run.json
 ```
 
+Monte Carlo studies of random fabrication defects use the parameters
+`defects.displacement` (standard deviation of a Gaussian displacement of every
+normal and output cell, nm), `defects.rotation` (degrees), `defects.missing`
+(probability that a normal cell is missing) and `defects.seed` (the sample).
+Sweeping the defect size on the first axis and `defects.seed` over 0..N-1 on
+the second simulates N samples of every defect level; every sample keeps its
+pattern of defects as their size grows. `summary --per-x` prints the fraction
+of fully correct samples (yield) per defect level with its 95 % confidence
+interval:
+
+```bash
+qca-sim robustness run examples/line.qcd hpc/frida/examples/line-montecarlo.json -o mc.json
+qca-sim robustness summary --per-x --header mc.json
+```
+
 The run file opens in QCAForge (Robustness → Open results). Inside a Slurm
 job array the slice and the thread count are taken from
 `SLURM_ARRAY_TASK_ID`/`SLURM_ARRAY_TASK_COUNT` and `SLURM_CPUS_PER_TASK`;
