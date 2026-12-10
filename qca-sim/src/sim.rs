@@ -91,5 +91,23 @@ pub fn run_sim(matches: &ArgMatches) -> Result<(), Box<dyn Error>> {
     progress_bar.finish_and_clear();
     println!("Simulation written to: {}", output.to_str().unwrap());
 
+    if let Some(energy) = &simulation_data.energy {
+        // 1 eV = 1000 meV; QCADesigner-E reports energies in eV.
+        println!(
+            "Energy dissipated to the bath: {:.4e} eV in total ({} cells, {:.1} ps), {:.4e} eV per clock cycle on average ({} complete cycles)",
+            energy.total.bath / 1000.0,
+            energy.cells.len(),
+            energy.duration,
+            energy.average_per_cycle.bath / 1000.0,
+            energy.cycles.len()
+        );
+        println!(
+            "Per clock cycle, energy given to the clock: {:.4e} eV, to neighbouring cells: {:.4e} eV, balance (bath + clock + neighbours): {:.4e} eV",
+            energy.average_per_cycle.clock / 1000.0,
+            energy.average_per_cycle.neighbours / 1000.0,
+            energy.average_per_cycle.net() / 1000.0
+        );
+    }
+
     Ok(())
 }

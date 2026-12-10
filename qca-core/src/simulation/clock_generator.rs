@@ -81,6 +81,23 @@ impl Generator for ClockGenerator {
                     -value.clamp(ampl_min, ampl_max)
                 })
                 .collect(),
+            // QCADesigner-E (coherence_vector_energy.c, GAUSS clock with the
+            // flank time t_slope_ramp a quarter of the period): zone i lags
+            // zone 0 by i quarter periods; at the start of its period a zone
+            // is at the minimum amplitude.
+            ClockWaveform::QCADesignerE => (0..4)
+                .map(|i| {
+                    let sigma = 0.25 / 3.0;
+                    let phase = (sample_fac - i as f64 * 0.25).rem_euclid(1.0);
+                    let value = if phase < 0.5 {
+                        ampl_max - (ampl_max - ampl_min) * (-0.5 * (phase / sigma).powi(2)).exp()
+                    } else {
+                        ampl_min
+                            + (ampl_max - ampl_min) * (-0.5 * ((phase - 0.5) / sigma).powi(2)).exp()
+                    };
+                    -value.clamp(ampl_min, ampl_max)
+                })
+                .collect(),
         };
         Some(states.try_into().unwrap())
     }
@@ -126,6 +143,13 @@ mod tests {
     fn qcaforge_waveform() {
         // Switch, hold, release and relax phases of a quarter period each.
         assert_eq!(clocks(ClockWaveform::QCAForge, 0)[0], -6.0);
+        // QCADesigner-E: minimum at the start of the period, maximum after
+        // the rising flank, minimum again after the falling flank.
+        assert!((clocks(ClockWaveform::QCADesignerE, 0)[0] + 0.2).abs() < 1e-12);
+        assert!((clocks(ClockWaveform::QCADesignerE, 150)[0] + 6.0).abs() < 1e-3);
+        assert!((clocks(ClockWaveform::QCADesignerE, 200)[0] + 6.0).abs() < 1e-12);
+        assert!((clocks(ClockWaveform::QCADesignerE, 350)[0] + 0.2).abs() < 1e-3);
+        assert!((clocks(ClockWaveform::QCADesignerE, 100)[1] + 0.2).abs() < 1e-12);
         assert_eq!(clocks(ClockWaveform::QCAForge, 150)[0], -0.2);
         assert_eq!(clocks(ClockWaveform::QCAForge, 350)[0], -6.0);
     }

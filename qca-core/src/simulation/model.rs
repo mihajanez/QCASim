@@ -1,6 +1,7 @@
 use crate::objects::architecture::QCACellArchitecture;
 use crate::objects::cell::QCACellIndex;
 use crate::objects::layer::QCALayer;
+use crate::simulation::energy::QCAEnergyReport;
 use crate::simulation::settings::OptionsList;
 use std::collections::HashMap;
 
@@ -55,12 +56,18 @@ pub enum ClockWaveform {
     /// [minimum, maximum] amplitude, so that each zone holds for about 40 % of
     /// the period and switches within about 8 % of it.
     QCADesigner,
+    /// QCADesigner-E's Gaussian clock (coherence_vector_energy.c): in the
+    /// first half of the period the amplitude rises from the minimum to the
+    /// maximum along a Gaussian flank, in the second half it falls back; each
+    /// flank lasts a quarter period (three standard deviations).
+    QCADesignerE,
 }
 
 impl ClockWaveform {
     pub fn from_index(index: usize) -> Self {
         match index {
             1 => ClockWaveform::QCADesigner,
+            2 => ClockWaveform::QCADesignerE,
             _ => ClockWaveform::QCAForge,
         }
     }
@@ -99,4 +106,10 @@ pub trait SimulationModelTrait: Sync + Send {
     fn calculate(&mut self, cell_index: QCACellIndex) -> bool;
 
     fn get_states(&self, cell_index: &QCACellIndex) -> Vec<f64>;
+
+    /// Energy dissipation of the simulation so far, for models that follow
+    /// the cells' energy.
+    fn get_energy_report(&self) -> Option<QCAEnergyReport> {
+        None
+    }
 }

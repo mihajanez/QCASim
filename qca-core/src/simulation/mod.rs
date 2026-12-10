@@ -21,6 +21,7 @@ pub mod settings;
 pub mod bistable;
 pub mod clock_generator;
 pub mod coherence;
+pub mod energy;
 pub mod file;
 pub mod icha;
 pub mod input_generator;
@@ -190,6 +191,7 @@ fn run_simulation_internal(
         simulated_samples += 1;
     }
     send_progress(SimulationProgress::Deinitializng, &progress_tx);
+    simulation_data.energy = sim_model.get_energy_report();
     simulation_data.metadata.duration = Local::now() - simulation_data.metadata.start_time;
     simulation_data.metadata.num_samples = simulated_samples;
 

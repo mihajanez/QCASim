@@ -1,0 +1,7 @@
+circuit	cells	vectors	qcadesigner_e_bath_eV	qcaforge_bath_eV	relative_difference	median_cell_difference	qcadesigner_e_clock_eV	qcaforge_clock_eV	qcadesigner_e_neighbours_eV	qcaforge_neighbours_eV
+USE_charac_wire	14	8	2.883600e-03	2.912005e-03	0.0099	0.0098	6.844448e-03	6.837377e-03	-9.750463e-03	-9.749388e-03
+USE_charac_inv	17	8	3.196710e-03	3.228208e-03	0.0099	0.0097	6.501953e-03	6.494057e-03	-9.723344e-03	-9.722264e-03
+USE_charac_and	21	8	6.930696e-03	6.999464e-03	0.0099	0.0098	7.895875e-03	7.885534e-03	-1.488668e-02	-1.488503e-02
+USE_charac_Maj	24	8	6.546213e-03	6.611215e-03	0.0099	0.0098	6.642079e-03	6.631264e-03	-1.324394e-02	-1.324248e-02
+USE_charac_fanout	25	8	4.611087e-03	4.656237e-03	0.0098	0.0098	5.099979e-03	5.086915e-03	-9.744230e-03	-9.743156e-03
+SQUARE_charac_MAJ	26	8	9.063853e-03	9.153885e-03	0.0099	0.0098	7.912808e-03	7.900111e-03	-1.705589e-02	-1.705400e-02

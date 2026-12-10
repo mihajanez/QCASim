@@ -47,6 +47,19 @@
 //! rho_11 - rho_22); the polarization of component k is the occupation of
 //! its state +1 minus that of its state -1.
 //!
+//! The model follows the energy of every cell, `<H> = -gamma lambda_x -
+//! (sum_j Ek_j P_j / 2) lambda_z` (`Tr(H rho)` for several components). In
+//! every time step the energy that leaves the cell is split into the energy
+//! dissipated to the thermal bath, `(<H> - <H>_ss) h / tau` (`<H>_ss` the
+//! energy of the thermal equilibrium, `h` the time step), the energy given to
+//! the clock, `lambda_x d gamma` (`-<dH/d gamma> d gamma`), and the energy
+//! given to the neighbours, `P / 2 d(sum_j Ek_j P_j)`; computed from the
+//! state at the start of the step, the three add up exactly to the decrease
+//! of `<H>` with Euler integration. The flows are summed per clock cycle of
+//! the cell and over the simulation (see [`crate::simulation::energy`]), as
+//! in QCADesigner-E's coherence vector energy engine, which evaluates them
+//! from the state at the end of the step (setting *Energy evaluation*).
+//!
 //! The default settings are QCADesigner's (1 K, relaxation time 1 fs, time
 //! step 0.1 fs, clock energies 3.8e-23 J and 9.8e-22 J), made for cells about
 //! 20 nm in size. The kink energies of larger cells, such as the 60-110 nm
@@ -58,6 +71,7 @@ use crate::objects::cell::{
     dot_probability_distribution_to_polarization, polarization_to_dot_probability_distribution,
 };
 use crate::simulation::bistable::BistableModel;
+use crate::simulation::energy::{QCACellEnergy, QCAEnergyCycle, QCAEnergyFlows, QCAEnergyReport};
 use crate::simulation::model::{
     ClockGeneratorSettingsTrait, ClockWaveform, SimulationModelSettingsTrait,
 };
@@ -108,6 +122,14 @@ pub struct CoherenceVectorModelSettings {
     /// 0 = explicit Euler, 1 = fourth-order Runge-Kutta.
     #[serde_inline_default(0)]
     integration_method: usize,
+
+    /// State from which the energy flows of a time step are computed: 0 =
+    /// the state at its start (the flows then add up exactly to the change
+    /// of the cells' energy with Euler integration), 1 = the state at its end
+    /// (as QCADesigner-E does; the energy dissipated to the bath is then
+    /// lower by about time_step / relaxation_time).
+    #[serde_inline_default(0)]
+    energy_evaluation: usize,
 }
 
 #[serde_inline_default]
@@ -214,13 +236,39 @@ enum CellState {
     MultiState(DensityMatrix),
 }
 
+/// Energy flows out of a cell [J]: to the bath, to the clock, to the
+/// neighbours.
+type Flows = [f64; 3];
+
+/// Energy bookkeeping of a cell.
+#[derive(Default)]
+struct CellEnergy {
+    /// Flows since the start of the current clock cycle.
+    current: Flows,
+    /// Start [s] of the current clock cycle (None before the first).
+    cycle_start: Option<f64>,
+    /// Complete clock cycles: start [s], end [s], flows.
+    cycles: Vec<(f64, f64, Flows)>,
+    /// Flows before the start of the current clock cycle.
+    closed: Flows,
+}
+
+impl CellEnergy {
+    /// Flows over the whole simulation.
+    fn total(&self) -> Flows {
+        std::array::from_fn(|c| self.closed[c] + self.current[c])
+    }
+}
+
 /// A cell whose state is simulated (normal and output cells).
 struct DynamicCell {
+    index: QCACellIndex,
     offset: usize,
     components: usize,
     clock_zone: usize,
     neighbours: Vec<Neighbour>,
     state: CellState,
+    energy: CellEnergy,
 }
 
 /// Input or fixed cell.
@@ -241,6 +289,13 @@ pub struct CoherenceVectorModel {
     polarization: Vec<f64>,
     /// Clock energies [J] of the previous sample (None before the first).
     previous_gamma: Option<[f64; 4]>,
+    /// Clock energies [J] of the previous time step.
+    step_gamma: [f64; 4],
+    /// Kink energies of the previous time step, at the offsets of the cells'
+    /// polarizations.
+    previous_fields: Vec<f64>,
+    /// Simulated time [s].
+    time: f64,
     diverged: bool,
 }
 
@@ -277,6 +332,7 @@ fn derivative(lambda: &[f64; 3], omega: &[f64; 3], lambda_ss: &[f64; 3], tau: f6
     ]
 }
 
+#[cfg(test)]
 /// Advances `lambda` by one time step `h` with constant `pek` and `gamma`.
 fn integrate(
     lambda: &[f64; 3],
@@ -287,9 +343,23 @@ fn integrate(
     h: f64,
     runge_kutta: bool,
 ) -> [f64; 3] {
-    let omega = [-2.0 * gamma / HBAR, 0.0, -pek / HBAR];
     let lambda_ss = steady_state(pek, gamma, temperature);
-    let f = |l: &[f64; 3]| derivative(l, &omega, &lambda_ss, tau);
+    integrate_in(lambda, pek, gamma, &lambda_ss, tau, h, runge_kutta)
+}
+
+/// Advances `lambda` by one time step `h` with constant `pek` and `gamma`,
+/// whose thermal equilibrium is `lambda_ss`.
+fn integrate_in(
+    lambda: &[f64; 3],
+    pek: f64,
+    gamma: f64,
+    lambda_ss: &[f64; 3],
+    tau: f64,
+    h: f64,
+    runge_kutta: bool,
+) -> [f64; 3] {
+    let omega = [-2.0 * gamma / HBAR, 0.0, -pek / HBAR];
+    let f = |l: &[f64; 3]| derivative(l, &omega, lambda_ss, tau);
     let add =
         |a: &[f64; 3], b: &[f64; 3], s: f64| [a[0] + s * b[0], a[1] + s * b[1], a[2] + s * b[2]];
     if !runge_kutta {
@@ -389,6 +459,7 @@ fn density_add(a: &DensityMatrix, b: &DensityMatrix, s: f64) -> DensityMatrix {
     r
 }
 
+#[cfg(test)]
 /// Advances the density matrix `rho` by one time step `h_step` with constant
 /// kink energies `fields` and tunnelling energy `gamma`.
 fn integrate_density(
@@ -402,7 +473,20 @@ fn integrate_density(
 ) -> DensityMatrix {
     let h = hamiltonian(rho.n, fields, gamma);
     let rho_ss = thermal_density(rho.n, &h, temperature);
-    let f = |r: &DensityMatrix| density_derivative(r, &h, &rho_ss, tau);
+    integrate_density_in(rho, &h, &rho_ss, tau, h_step, runge_kutta)
+}
+
+/// Advances the density matrix `rho` by one time step `h_step` under the
+/// Hamiltonian `h` with thermal equilibrium `rho_ss`.
+fn integrate_density_in(
+    rho: &DensityMatrix,
+    h: &Matrix,
+    rho_ss: &Matrix,
+    tau: f64,
+    h_step: f64,
+    runge_kutta: bool,
+) -> DensityMatrix {
+    let f = |r: &DensityMatrix| density_derivative(r, h, rho_ss, tau);
     if !runge_kutta {
         return density_add(rho, &f(rho), h_step);
     }
@@ -498,6 +582,9 @@ impl CoherenceVectorModel {
             static_cells: vec![],
             polarization: vec![],
             previous_gamma: None,
+            step_gamma: [0.0; 4],
+            previous_fields: vec![],
+            time: 0.0,
             diverged: false,
         }
     }
@@ -511,6 +598,15 @@ impl CoherenceVectorModel {
     }
 
     fn kink_fields_into(cell: &DynamicCell, polarization: &[f64], fields: &mut [f64]) {
+        // Fast path for the common case of two-state cells.
+        if fields.len() == 1 && cell.neighbours.iter().all(|n| n.components == 1) {
+            fields[0] = cell
+                .neighbours
+                .iter()
+                .map(|n| n.kink_energy[0] * polarization[n.offset])
+                .sum();
+            return;
+        }
         fields.fill(0.0);
         for neighbour in &cell.neighbours {
             let p = &polarization[neighbour.offset..neighbour.offset + neighbour.components];
@@ -564,6 +660,9 @@ impl CoherenceVectorModel {
         let tau = settings.relaxation_time * 1e-15;
         let temperature = settings.temperature;
         let runge_kutta = settings.integration_method == 1;
+        let energy_at_end = settings.energy_evaluation == 1;
+
+        let amplitude_middle = 0.5 * (clock.amplitude_min + clock.amplitude_max) * MEV;
 
         // Summed kink energies, at the offsets of the cells' polarizations.
         let mut fields = vec![0.0; self.polarization.len()];
@@ -571,6 +670,13 @@ impl CoherenceVectorModel {
             // Clock energies in the middle of the time step.
             let s = (step as f64 + 0.5) / steps as f64;
             let gamma: [f64; 4] = std::array::from_fn(|z| from[z] + (to[z] - from[z]) * s);
+            // A new clock cycle of the cells in zone z starts when the clock
+            // of zone z + 1 rises through the middle of the clock range.
+            let new_cycle: [bool; 4] = std::array::from_fn(|z| {
+                let next = (z + 1) % 4;
+                self.step_gamma[next] < amplitude_middle && gamma[next] >= amplitude_middle
+            });
+            let time = self.time;
 
             for cell in &self.dynamic_cells {
                 Self::kink_fields_into(
@@ -580,19 +686,32 @@ impl CoherenceVectorModel {
                 );
             }
             for cell in self.dynamic_cells.iter_mut() {
+                let previous_gamma = self.step_gamma[cell.clock_zone];
                 let gamma = gamma[cell.clock_zone];
                 let cell_fields = &fields[cell.offset..cell.offset + cell.components];
-                let (next, magnitude) = match &cell.state {
+
+                // Energy that leaves the cell in this time step, from the
+                // state at its start: the change of the Hamiltonian (clock
+                // and neighbours) and the relaxation towards the thermal
+                // equilibrium (bath). With explicit Euler integration the
+                // three flows add up exactly to the decrease of the cell's
+                // energy <H>, since the coherent part conserves it.
+                let mut flows: Flows = [0.0; 3];
+                // The state is updated in place (a multi-state cell's
+                // density matrix is large); `magnitude` detects divergence.
+                let magnitude = match &mut cell.state {
                     CellState::TwoState(lambda) => {
-                        let next = integrate(
-                            lambda,
-                            cell_fields[0],
-                            gamma,
-                            temperature,
-                            tau,
-                            h,
-                            runge_kutta,
-                        );
+                        let pek = cell_fields[0];
+                        // <H> = -gamma lambda_x - pek / 2 lambda_z.
+                        let lambda_ss = steady_state(pek, gamma, temperature);
+                        let energy = -gamma * lambda[0] - 0.5 * pek * lambda[2];
+                        let steady_energy = -gamma * lambda_ss[0] - 0.5 * pek * lambda_ss[2];
+                        flows[0] = (energy - steady_energy) / tau * h;
+                        flows[1] = lambda[0] * (gamma - previous_gamma);
+                        flows[2] = 0.5 * lambda[2] * (pek - self.previous_fields[cell.offset]);
+
+                        let next =
+                            integrate_in(lambda, pek, gamma, &lambda_ss, tau, h, runge_kutta);
                         let norm =
                             (next[0] * next[0] + next[1] * next[1] + next[2] * next[2]).sqrt();
                         // The explicit integration lengthens the vector
@@ -602,18 +721,54 @@ impl CoherenceVectorModel {
                         } else {
                             next
                         };
-                        (CellState::TwoState(next), norm)
+                        if energy_at_end {
+                            let energy = -gamma * next[0] - 0.5 * pek * next[2];
+                            flows[0] = (energy - steady_energy) / tau * h;
+                            flows[1] = next[0] * (gamma - previous_gamma);
+                        }
+                        *lambda = next;
+                        norm
                     }
                     CellState::MultiState(rho) => {
-                        let next = integrate_density(
-                            rho,
-                            cell_fields,
-                            gamma,
-                            temperature,
-                            tau,
-                            h,
-                            runge_kutta,
-                        );
+                        let n = rho.n;
+                        let hamilton = hamiltonian(n, cell_fields, gamma);
+                        let rho_ss = thermal_density(n, &hamilton, temperature);
+                        // <H> = Tr(H rho) (H is real and symmetric).
+                        let mut energy = 0.0;
+                        let mut steady_energy = 0.0;
+                        let mut coherence = 0.0;
+                        for a in 0..n {
+                            for b in 0..n {
+                                energy += hamilton[a][b] * rho.re[b][a];
+                                steady_energy += hamilton[a][b] * rho_ss[b][a];
+                                if a != b {
+                                    coherence += rho.re[a][b];
+                                }
+                            }
+                        }
+                        flows[0] = (energy - steady_energy) / tau * h;
+                        flows[1] = coherence * (gamma - previous_gamma);
+                        for (k, field) in cell_fields.iter().enumerate() {
+                            let p = rho.re[2 * k][2 * k] - rho.re[2 * k + 1][2 * k + 1];
+                            flows[2] += 0.5 * p * (field - self.previous_fields[cell.offset + k]);
+                        }
+
+                        let next =
+                            integrate_density_in(rho, &hamilton, &rho_ss, tau, h, runge_kutta);
+                        if energy_at_end {
+                            let mut energy = 0.0;
+                            let mut coherence = 0.0;
+                            for a in 0..n {
+                                for b in 0..n {
+                                    energy += hamilton[a][b] * next.re[b][a];
+                                    if a != b {
+                                        coherence += next.re[a][b];
+                                    }
+                                }
+                            }
+                            flows[0] = (energy - steady_energy) / tau * h;
+                            flows[1] = coherence * (gamma - previous_gamma);
+                        }
                         let trace: f64 = (0..next.n).map(|a| next.re[a][a]).sum();
                         let minimum = (0..next.n)
                             .map(|a| next.re[a][a])
@@ -625,9 +780,26 @@ impl CoherenceVectorModel {
                         } else {
                             trace
                         };
-                        (CellState::MultiState(next), measure)
+                        *rho = next;
+                        measure
                     }
                 };
+
+                let energy = &mut cell.energy;
+                if new_cycle[cell.clock_zone] {
+                    if let Some(start) = energy.cycle_start {
+                        energy.cycles.push((start, time, energy.current));
+                    }
+                    for c in 0..3 {
+                        energy.closed[c] += energy.current[c];
+                    }
+                    energy.cycle_start = Some(time);
+                    energy.current = [0.0; 3];
+                }
+                for c in 0..3 {
+                    energy.current[c] += flows[c];
+                }
+
                 // A time step too large for the relaxation time makes the
                 // explicit integration unstable.
                 if !magnitude.is_finite() || magnitude > 1.5 {
@@ -638,13 +810,14 @@ impl CoherenceVectorModel {
                         self.diverged = true;
                     }
                     cell.state = cell.state.steady(cell_fields, gamma, temperature);
-                } else {
-                    cell.state = next;
                 }
             }
             for cell in &self.dynamic_cells {
                 Self::store_polarization(cell, &mut self.polarization);
             }
+            std::mem::swap(&mut fields, &mut self.previous_fields);
+            self.step_gamma = gamma;
+            self.time += h;
         }
     }
 }
@@ -772,6 +945,16 @@ impl SimulationModelTrait for CoherenceVectorModel {
                 true,
                 Some(vec!["Euler", "Runge-Kutta (4th order)"]),
             ),
+            number_input(
+                "energy_evaluation",
+                "Energy evaluation",
+                "State from which the energy dissipation of a time step is computed: 0 = its start (the energy flows of every cell add up to the change of its energy), 1 = its end (as QCADesigner-E; underestimates the dissipation by about time step / relaxation time)",
+                Some(0.0),
+                Some(1.0),
+                None,
+                true,
+                Some(vec!["Start of time step", "End of time step (QCADesigner-E)"]),
+            ),
         ]
     }
 
@@ -830,12 +1013,12 @@ impl SimulationModelTrait for CoherenceVectorModel {
             number_input(
                 "waveform",
                 "Clock waveform",
-                "Shape of the clock signals: 0 = QCAForge (switch, hold, release and relax phases of a quarter period each), 1 = QCADesigner (a clipped cosine with twice the amplitude range)",
+                "Shape of the clock signals: 0 = QCAForge (switch, hold, release and relax phases of a quarter period each), 1 = QCADesigner (a clipped cosine with twice the amplitude range), 2 = QCADesigner-E (Gaussian flanks of a quarter period)",
                 Some(0.0),
-                Some(1.0),
+                Some(2.0),
                 None,
                 true,
-                Some(vec!["QCAForge", "QCADesigner"]),
+                Some(vec!["QCAForge", "QCADesigner", "QCADesigner-E"]),
             ),
             number_input(
                 "clock_period",
@@ -881,6 +1064,9 @@ impl SimulationModelTrait for CoherenceVectorModel {
         self.static_cells.clear();
         self.polarization.clear();
         self.previous_gamma = None;
+        self.step_gamma = [0.0; 4];
+        self.previous_fields.clear();
+        self.time = 0.0;
         self.diverged = false;
 
         let permitivity = self.model_settings.relative_permitivity;
@@ -916,12 +1102,14 @@ impl SimulationModelTrait for CoherenceVectorModel {
                     CellType::Normal | CellType::Output => {
                         self.polarization.extend(vec![0.0; components]);
                         self.dynamic_cells.push(DynamicCell {
+                            index: index.clone(),
                             offset,
                             components,
                             clock_zone: (cell.clock_phase_shift.rem_euclid(360.0) / 90.0) as usize
                                 % 4,
                             neighbours: vec![],
                             state: CellState::new(components),
+                            energy: CellEnergy::default(),
                         });
                     }
                 }
@@ -987,7 +1175,18 @@ impl SimulationModelTrait for CoherenceVectorModel {
         // QCAForge's clock values are negative energies in meV.
         let gamma: [f64; 4] = std::array::from_fn(|z| -clock_states[z] * MEV);
         match self.previous_gamma {
-            None => self.solve_steady_state(&gamma),
+            None => {
+                self.solve_steady_state(&gamma);
+                self.step_gamma = gamma;
+                self.previous_fields = vec![0.0; self.polarization.len()];
+                for cell in &self.dynamic_cells {
+                    Self::kink_fields_into(
+                        cell,
+                        &self.polarization,
+                        &mut self.previous_fields[cell.offset..cell.offset + cell.components],
+                    );
+                }
+            }
             Some(previous) => self.advance(&previous, &gamma),
         }
         self.previous_gamma = Some(gamma);
@@ -1006,6 +1205,42 @@ impl SimulationModelTrait for CoherenceVectorModel {
             polarization.iter_mut().for_each(|p| *p /= sum);
         }
         polarization_to_dot_probability_distribution(&polarization)
+    }
+
+    fn get_energy_report(&self) -> Option<QCAEnergyReport> {
+        if self.previous_gamma.is_none() {
+            return None;
+        }
+        let flows = |f: &Flows| QCAEnergyFlows {
+            bath: f[0] / MEV,
+            clock: f[1] / MEV,
+            neighbours: f[2] / MEV,
+        };
+        let cells = self
+            .dynamic_cells
+            .iter()
+            .map(|cell| QCACellEnergy {
+                index: cell.index.clone(),
+                clock_zone: cell.clock_zone,
+                total: flows(&cell.energy.total()),
+                cycles: cell
+                    .energy
+                    .cycles
+                    .iter()
+                    .map(|(start, end, f)| QCAEnergyCycle {
+                        start: start * 1e12,
+                        end: end * 1e12,
+                        flows: flows(f),
+                    })
+                    .collect(),
+            })
+            .collect();
+        Some(QCAEnergyReport::new(
+            self.get_unique_id(),
+            self.clock_settings.clock_period,
+            self.time * 1e12,
+            cells,
+        ))
     }
 }
 

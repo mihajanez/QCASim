@@ -1,6 +1,7 @@
 use crate::design::file::QCADesign;
 use crate::get_qca_core_version;
 use crate::objects::cell::QCACellIndex;
+use crate::simulation::energy::QCAEnergyReport;
 use chrono::{DateTime, Local, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use serde_inline_default::serde_inline_default;
@@ -13,6 +14,8 @@ pub const SIMULATION_FILE_EXTENSION: &str = "qcs";
 const DESIGN_ENTRY_NAME: &str = "DESIGN.json";
 const SIM_METADATA_ENTRY_NAME: &str = "METADATA.json";
 const SIM_DATA_ENTRY_NAME: &str = "DATA.bin";
+/// Optional energy report (models that follow the cells' energy).
+const SIM_ENERGY_ENTRY_NAME: &str = "ENERGY.json";
 
 #[serde_inline_default]
 #[derive(Serialize, Deserialize, Debug)]
@@ -37,6 +40,7 @@ pub struct QCASimulationData {
     pub metadata: QCASimulationMetadata,
     pub clock_data: [Vec<f64>; 4],
     pub cells_data: Vec<QCACellData>,
+    pub energy: Option<QCAEnergyReport>,
 }
 
 impl QCACellData {
@@ -66,6 +70,7 @@ impl QCASimulationData {
             clock_data: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             cells_data: Vec::new(),
             metadata: QCASimulationMetadata::new(),
+            energy: None,
         }
     }
 }
@@ -175,6 +180,11 @@ pub fn write_to_file(
     let sim_data_raw = get_sim_data_raw(simulation_data);
     write_slice(&mut builder, SIM_DATA_ENTRY_NAME, sim_data_raw)?;
 
+    if let Some(energy) = &simulation_data.energy {
+        let energy_raw = serde_json::to_vec_pretty(energy).map_err(|error| error.to_string())?;
+        write_slice(&mut builder, SIM_ENERGY_ENTRY_NAME, energy_raw)?;
+    }
+
     builder.into_inner().map_err(|error| error.to_string())?;
 
     Ok(())
@@ -187,6 +197,7 @@ pub fn read_from_file(file: File) -> Result<(QCADesign, QCASimulationData), Stri
     let mut design: Option<QCADesign> = None;
     let mut metadata: Option<QCASimulationMetadata> = None;
     let mut sim_data: Option<Vec<u8>> = None;
+    let mut energy: Option<QCAEnergyReport> = None;
 
     for entry in entries {
         let mut entry = entry.map_err(|error| error.to_string())?;
@@ -219,6 +230,16 @@ pub fn read_from_file(file: File) -> Result<(QCADesign, QCASimulationData), Stri
                     .map_err(|error| error.to_string())?;
                 sim_data = Some(contents);
             }
+            SIM_ENERGY_ENTRY_NAME => {
+                let mut contents = String::new();
+                let _ = entry
+                    .read_to_string(&mut contents)
+                    .map_err(|error| error.to_string())?;
+                energy = Some(
+                    serde_json::from_str::<QCAEnergyReport>(contents.as_str())
+                        .map_err(|error| error.to_string())?,
+                );
+            }
             _ => {}
         }
     }
@@ -228,6 +249,7 @@ pub fn read_from_file(file: File) -> Result<(QCADesign, QCASimulationData), Stri
             if let Some(sim_data) = sim_data {
                 let mut simulation = QCASimulationData::new();
                 simulation.metadata = metadata;
+                simulation.energy = energy;
                 read_sim_stream(&mut simulation, &design, sim_data)
                     .map_err(|error| error.to_string())?;
                 Ok((design, simulation))

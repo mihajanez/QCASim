@@ -1029,6 +1029,46 @@ psz=out
     }
 
     #[test]
+    fn coherence_vector_energy_balances() {
+        use crate::simulation::models::prepare_simulation;
+        use crate::simulation::run_simulation;
+
+        let mut design = import_qcadesigner(WIRE).unwrap().design;
+        let settings = &mut design.simulation_settings;
+        settings.selected_simulation_model_id = Some("coherence_vector".to_string());
+        let coherence = settings
+            .simulation_model_settings
+            .get_mut("coherence_vector")
+            .unwrap();
+        let clock = &mut coherence.clock_generator_settings;
+        clock["waveform"] = Value::from(2);
+        clock["clock_period"] = Value::from(4.0);
+        clock["samples_per_input"] = Value::from(800);
+        clock["num_cycles"] = Value::from(4);
+        let (model, sequence) = prepare_simulation(&design).unwrap();
+        let data = run_simulation(
+            model,
+            design.layers.clone(),
+            design.cell_architectures.clone(),
+            sequence,
+        );
+        let energy = data
+            .energy
+            .expect("the coherence vector model reports energy");
+        assert_eq!(energy.model, "coherence_vector");
+        assert!(energy.cycles.len() >= 2);
+        assert!((energy.duration - 16.0).abs() < 0.1);
+        for cycle in &energy.cycles {
+            assert!(cycle.bath > 0.0);
+            // A cell ends each cycle in the state it started it in, so the
+            // energy that leaves it sums to zero.
+            assert!(cycle.net().abs() < 1e-3 * cycle.clock.abs().max(cycle.bath));
+        }
+        let cell_sum: f64 = energy.cells.iter().map(|c| c.total.bath).sum();
+        assert!((cell_sum - energy.total.bath).abs() < 1e-9 * energy.total.bath);
+    }
+
+    #[test]
     fn rejects_unbalanced_blocks() {
         assert!(import_qcadesigner("[TYPE:DESIGN]\n[TYPE:QCADLayer]\n").is_err());
         assert!(import_qcadesigner("[VERSION]\n[#VERSION]\n").is_err());
