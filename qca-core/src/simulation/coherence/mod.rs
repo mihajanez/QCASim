@@ -268,6 +268,10 @@ struct DynamicCell {
     components: usize,
     clock_zone: usize,
     neighbours: Vec<Neighbour>,
+    /// For a two-state cell whose neighbours are all two-state cells: the
+    /// neighbours' polarization offsets and kink energies [J], stored
+    /// contiguously for the inner loop of the time integration.
+    two_state_neighbours: Vec<(usize, f64)>,
     state: CellState,
     energy: CellEnergy,
     /// Kink energies acting on the cell in the previous time step.
@@ -284,8 +288,13 @@ struct StepParameters {
     energy_at_end: bool,
 }
 
-/// Designs with at least this many simulated cells update them in parallel.
-const PARALLEL_CELLS: usize = 256;
+/// Designs with at least this many simulated cells update them in parallel
+/// when more than one thread is available. The cells synchronize after every
+/// time step, so smaller designs run faster on one thread.
+const PARALLEL_CELLS: usize = 2048;
+
+/// Smallest number of cells that one thread updates in a time step.
+const PARALLEL_CHUNK: usize = 256;
 
 /// Input or fixed cell.
 struct StaticCell {
@@ -611,11 +620,11 @@ impl CoherenceVectorModel {
 
     fn kink_fields_into(cell: &DynamicCell, polarization: &[f64], fields: &mut [f64]) {
         // Fast path for the common case of two-state cells.
-        if fields.len() == 1 && cell.neighbours.iter().all(|n| n.components == 1) {
+        if !cell.two_state_neighbours.is_empty() {
             fields[0] = cell
-                .neighbours
+                .two_state_neighbours
                 .iter()
-                .map(|n| n.kink_energy[0] * polarization[n.offset])
+                .map(|&(offset, kink_energy)| kink_energy * polarization[offset])
                 .sum();
             return;
         }
@@ -686,7 +695,8 @@ impl CoherenceVectorModel {
         // Large designs update their cells in parallel; every cell depends
         // only on the polarizations of the previous time step, so that the
         // result does not depend on the number of threads.
-        let parallel = self.dynamic_cells.len() >= PARALLEL_CELLS;
+        let parallel =
+            rayon::current_num_threads() > 1 && self.dynamic_cells.len() >= PARALLEL_CELLS;
         for step in 0..steps {
             // Clock energies in the middle of the time step.
             let s = (step as f64 + 0.5) / steps as f64;
@@ -714,6 +724,7 @@ impl CoherenceVectorModel {
             let diverged = if parallel {
                 self.dynamic_cells
                     .par_iter_mut()
+                    .with_min_len(PARALLEL_CHUNK)
                     .map(update)
                     .reduce(|| false, |a, b| a || b)
             } else {
@@ -1171,6 +1182,7 @@ impl SimulationModelTrait for CoherenceVectorModel {
                             clock_zone: (cell.clock_phase_shift.rem_euclid(360.0) / 90.0) as usize
                                 % 4,
                             neighbours: vec![],
+                            two_state_neighbours: vec![],
                             state: CellState::new(components),
                             energy: CellEnergy::default(),
                             previous_fields: [0.0; 2],
@@ -1221,7 +1233,17 @@ impl SimulationModelTrait for CoherenceVectorModel {
                     kink_energy,
                 });
             }
-            self.dynamic_cells[d].neighbours = neighbours;
+            let cell = &mut self.dynamic_cells[d];
+            cell.two_state_neighbours =
+                if cell.components == 1 && neighbours.iter().all(|n| n.components == 1) {
+                    neighbours
+                        .iter()
+                        .map(|n| (n.offset, n.kink_energy[0]))
+                        .collect()
+                } else {
+                    vec![]
+                };
+            cell.neighbours = neighbours;
             d += 1;
         }
     }
