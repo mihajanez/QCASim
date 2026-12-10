@@ -50,7 +50,7 @@ which the clocked pipeline holds only values computed from applied inputs
   output does not depend on the input, and whether it is stuck at 0 or 1
   depends on the order in which the cells are updated, in QCADesigner (random
   seed, or sequential order) as in QCASim. QCAForge simulates the whole benchmark
-  with the bistable model in 0.4 s, QCADesigner in 1.8 s.
+  with the bistable model in 0.5 s, QCADesigner in 1.9 s.
 * **Coherence vector.** With the settings of an imported design
   (QCADesigner's defaults: 1 K, relaxation time 1 fs, time step 0.1 fs,
   Euler integration, radius of effect 80 nm, and QCADesigner's clock period)
@@ -67,7 +67,7 @@ which the clocked pipeline holds only values computed from applied inputs
   relaxation time much shorter than a clock period, does not change any
   output. QCAForge simulates the largest circuit (`USE_charac_FullAdder`,
   3 inputs, 16 clock periods, 700 000 time steps) in 17 s, including the
-  energy bookkeeping, QCADesigner in 46 s on the same machine.
+  energy bookkeeping, QCADesigner in 52 s on the same machine.
 * **ICHA.** QCADesigner has no ICHA model; its coherence vector engine is the
   closest one. ICHA gives the same outputs on 16 circuits. Besides the
   10-inverter chain, it differs on two layouts: in `USE_charac_Maj` the input
@@ -86,8 +86,8 @@ which the clocked pipeline holds only values computed from applied inputs
 `results.tsv` lists, per circuit, the agreeing values (second pass), the
 largest difference of the hold-window polarizations and the median duration
 of three runs of each engine on one core of a 2.1 GHz Intel Xeon virtual
-machine (QCAForge 1.3.0 with `qca-sim sim`, QCADesigner with `dump_sim`, both
-including file input and output).
+machine (QCASim 1.4.0 with `qca-sim sim` and `RAYON_NUM_THREADS=1`,
+QCADesigner with `dump_sim`, both including file input and output).
 
 ## Energy dissipation
 
