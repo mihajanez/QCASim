@@ -11,3 +11,8 @@ validation/qcadesigner/dump_sim
 validation/qcadesigner/energy_sim
 validation/qcadesigner/QCADesignerE_Diss.trace
 validation/qcadesigner/__pycache__/
+validation/qcadesigner/dump_sim_fixed
+validation/fiction/work/
+validation/fiction/__pycache__/
+validation/exact/__pycache__/
+validation/fiction/circuits/*.qca

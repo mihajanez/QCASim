@@ -1,0 +1,25 @@
+module top( a0 , a1 , b0 , b1 , p0 , p1 , p2 , p3 );
+  input a0 , a1 , b0 , b1 ;
+  output p0 , p1 , p2 , p3 ;
+  wire n1 , n2 , n3 , n4 , n5 , n6 , n7 , n8 , n9 , n10 , n11 , n12 , n13 , n14 , n15 , n16 ;
+  assign n1 = a0 & b0 ;
+  assign n2 = a0 & b1 ;
+  assign n3 = a1 & b0 ;
+  assign n4 = a1 & b1 ;
+  assign p0 = n1 ;
+  assign n5 = ~n3 ;
+  assign n6 = n2 & n5 ;
+  assign n7 = ~n2 ;
+  assign n8 = n7 & n3 ;
+  assign n9 = n6 | n8 ;
+  assign p1 = n9 ;
+  assign n10 = n2 & n3 ;
+  assign n11 = ~n10 ;
+  assign n12 = n4 & n11 ;
+  assign n13 = ~n4 ;
+  assign n14 = n13 & n10 ;
+  assign n15 = n12 | n14 ;
+  assign p2 = n15 ;
+  assign n16 = n4 & n10 ;
+  assign p3 = n16 ;
+endmodule

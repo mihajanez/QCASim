@@ -1,0 +1,11 @@
+--- a/QCADesignerE/src/bistable_simulation.c	2026-12-08 10:14:45.413997911 +0000
++++ b/QCADesignerE/src/bistable_simulation.c	2026-12-10 11:41:14.094901993 +0000
+@@ -380,7 +380,7 @@
+ 
+             // If any cells polarization has changed beyond this threshold
+             // then the entire circuit is assumed to have not converged.
+-            stable = (fabs (new_polarization - old_polarization) <= tolerance) ;
++            if (fabs (new_polarization - old_polarization) > tolerance) stable = FALSE ;
+             }
+           }
+         }

@@ -1,0 +1,80 @@
+tool	arguments	milliseconds
+forge	sim -o work/runs/c17__forge_b.qcs work/runs/c17__forge_b.qcd	634
+forge	sim -o work/runs/parity4__forge_b.qcs work/runs/parity4__forge_b.qcd	419
+qcad	-f circuits/mult2.qca -e BISTABLE -r 0	675
+forge	sim -o work/runs/mult2__forge_b.qcs work/runs/mult2__forge_b.qcd	726
+forge	sim -o work/runs/adder1__forge_b.qcs work/runs/adder1__forge_b.qcd	244
+qcad	-f circuits/mux4.qca -e BISTABLE -r 0	797
+forge	sim -o work/runs/mux4__forge_b.qcs work/runs/mux4__forge_b.qcd	2464
+qcad	-f circuits/parity6.qca -e BISTABLE -r 0	824
+forge	sim -o work/runs/parity6__forge_b.qcs work/runs/parity6__forge_b.qcd	3347
+qcad	-f circuits/adder2.qca -e BISTABLE -r 0	1298
+forge	sim -o work/runs/adder2__forge_b.qcs work/runs/adder2__forge_b.qcd	3599
+qcad	-f circuits/adder3.qca -e BISTABLE -r 0	4515
+forge	sim -o work/runs/adder3__forge_b.qcs work/runs/adder3__forge_b.qcd	26163
+qcad	-f circuits/adder4.qca -e BISTABLE -r 0	11673
+forge	sim -o work/runs/adder4__forge_b.qcs work/runs/adder4__forge_b.qcd	171033
+forge	sim -o work/runs/c17__forge_b.qcs work/runs/c17__forge_b.qcd	488
+forge	sim -o work/runs/parity4__forge_b.qcs work/runs/parity4__forge_b.qcd	312
+forge	sim -o work/runs/mult2__forge_b.qcs work/runs/mult2__forge_b.qcd	592
+forge	sim -o work/runs/adder1__forge_b.qcs work/runs/adder1__forge_b.qcd	299
+forge	sim -o work/runs/mux4__forge_b.qcs work/runs/mux4__forge_b.qcd	2410
+forge	sim -o work/runs/parity6__forge_b.qcs work/runs/parity6__forge_b.qcd	2926
+forge	sim -o work/runs/adder2__forge_b.qcs work/runs/adder2__forge_b.qcd	3699
+forge	sim -o work/runs/adder3__forge_b.qcs work/runs/adder3__forge_b.qcd	24272
+forge	sim -o work/runs/adder4__forge_b.qcs work/runs/adder4__forge_b.qcd	149637
+qcad	-f circuits/c17.qca -e BISTABLE	618
+forge	sim -o work/runs/c17__forge_b.qcs work/runs/c17__forge_b.qcd	525
+qcad	-f circuits/parity4.qca -e BISTABLE	818
+forge	sim -o work/runs/parity4__forge_b.qcs work/runs/parity4__forge_b.qcd	348
+qcad	-f circuits/mult2.qca -e BISTABLE	1307
+forge	sim -o work/runs/mult2__forge_b.qcs work/runs/mult2__forge_b.qcd	595
+qcad	-f circuits/adder1.qca -e BISTABLE	872
+forge	sim -o work/runs/adder1__forge_b.qcs work/runs/adder1__forge_b.qcd	298
+qcad	-f circuits/mux4.qca -e BISTABLE	1198
+forge	sim -o work/runs/mux4__forge_b.qcs work/runs/mux4__forge_b.qcd	2199
+qcad	-f circuits/parity6.qca -e BISTABLE	1882
+forge	sim -o work/runs/parity6__forge_b.qcs work/runs/parity6__forge_b.qcd	2542
+qcad	-f circuits/adder2.qca -e BISTABLE	3512
+forge	sim -o work/runs/adder2__forge_b.qcs work/runs/adder2__forge_b.qcd	3482
+qcad	-f circuits/adder3.qca -e BISTABLE	6464
+forge	sim -o work/runs/adder3__forge_b.qcs work/runs/adder3__forge_b.qcd	23475
+qcad	-f circuits/adder4.qca -e BISTABLE	16248
+forge	sim -o work/runs/adder4__forge_b.qcs work/runs/adder4__forge_b.qcd	147974
+forge	sim -o work/runs_fixed/c17__forge_b.qcs work/runs_fixed/c17__forge_b.qcd	619
+forge	sim -o work/runs_fixed/parity4__forge_b.qcs work/runs_fixed/parity4__forge_b.qcd	397
+forge	sim -o work/runs_fixed/mult2__forge_b.qcs work/runs_fixed/mult2__forge_b.qcd	710
+forge	sim -o work/runs_fixed/adder1__forge_b.qcs work/runs_fixed/adder1__forge_b.qcd	303
+forge	sim -o work/runs_fixed/mux4__forge_b.qcs work/runs_fixed/mux4__forge_b.qcd	2329
+forge	sim -o work/runs_fixed/parity6__forge_b.qcs work/runs_fixed/parity6__forge_b.qcd	2632
+forge	sim -o work/runs_fixed/adder2__forge_b.qcs work/runs_fixed/adder2__forge_b.qcd	3114
+qcadfix	-f circuits/adder3.qca -e BISTABLE -r 0	11495
+forge	sim -o work/runs_fixed/adder3__forge_b.qcs work/runs_fixed/adder3__forge_b.qcd	23118
+qcadfix	-f circuits/adder4.qca -e BISTABLE -r 0	50243
+forge	sim -o work/runs_fixed/adder4__forge_b.qcs work/runs_fixed/adder4__forge_b.qcd	154478
+qcad	-f circuits/c17.qca -e COHERENCE_VECTOR	52439
+forge	sim -o work/runs/c17__forge_cv.qcs work/runs/c17__forge_cv.qcd	21772
+qcad	-f circuits/parity4.qca -e COHERENCE_VECTOR	76496
+forge	sim -o work/runs/parity4__forge_cv.qcs work/runs/parity4__forge_cv.qcd	27329
+qcad	-f circuits/mult2.qca -e COHERENCE_VECTOR	133524
+forge	sim -o work/runs/mult2__forge_cv.qcs work/runs/mult2__forge_cv.qcd	45282
+qcad	-f circuits/adder1.qca -e COHERENCE_VECTOR	107405
+forge	sim -o work/runs/adder1__forge_cv.qcs work/runs/adder1__forge_cv.qcd	38794
+qcad	-f circuits/mux4.qca -e COHERENCE_VECTOR	142758
+forge	sim -o work/runs/mux4__forge_cv.qcs work/runs/mux4__forge_cv.qcd	51410
+qcad	-f circuits/parity6.qca -e COHERENCE_VECTOR	161416
+forge	sim -o work/runs/parity6__forge_cv.qcs work/runs/parity6__forge_cv.qcd	58746
+qcad	-f circuits/adder2.qca -e COHERENCE_VECTOR	317978
+forge	sim -o work/runs/adder2__forge_cv.qcs work/runs/adder2__forge_cv.qcd	114252
+qcad	-f circuits/adder3.qca -e COHERENCE_VECTOR	759866
+forge	sim -o work/runs/adder3__forge_cv.qcs work/runs/adder3__forge_cv.qcd	274031
+qcad	-f circuits/adder4.qca -e COHERENCE_VECTOR	1620486
+forge	sim -o work/runs/adder4__forge_cv.qcs work/runs/adder4__forge_cv.qcd	478727
+qcadfix	-f circuits/adder4.qca -e BISTABLE -r 0 -s 102400	167623
+qcadfix	-f circuits/c17.qca -e BISTABLE -r 0 -s 6400	233
+qcadfix	-f circuits/parity4.qca -e BISTABLE -r 0 -s 3200	325
+qcadfix	-f circuits/mult2.qca -e BISTABLE -r 0 -s 3200	451
+qcadfix	-f circuits/adder1.qca -e BISTABLE -r 0 -s 1600	148
+qcadfix	-f circuits/mux4.qca -e BISTABLE -r 0 -s 12800	1448
+qcadfix	-f circuits/parity6.qca -e BISTABLE -r 0 -s 12800	1727
+qcadfix	-f circuits/adder2.qca -e BISTABLE -r 0 -s 6400	2101

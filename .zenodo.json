@@ -1,0 +1,30 @@
+{
+  "title": "QCASim: Simulation core and command-line tool for binary and multi-valued quantum-dot cellular automata",
+  "description": "QCACore, the simulation core of the QCAForge framework (bistable, coherence-vector and ICHA models, open QCD/QCS formats, robustness engine), and QCASim, its command-line tool with Slurm workflows for HPC clusters.",
+  "upload_type": "software",
+  "license": "MIT",
+  "creators": [
+    {
+      "name": "Janež, Miha",
+      "affiliation": "University of Ljubljana, Faculty of Computer and Information Science"
+    },
+    {
+      "name": "Krajnc, Miha",
+      "affiliation": "University of Ljubljana, Faculty of Computer and Information Science"
+    },
+    {
+      "name": "Mraz, Miha",
+      "affiliation": "University of Ljubljana, Faculty of Computer and Information Science"
+    },
+    {
+      "name": "Lebar Bajec, Iztok",
+      "affiliation": "University of Ljubljana, Faculty of Computer and Information Science"
+    }
+  ],
+  "keywords": [
+    "quantum-dot cellular automata",
+    "multi-valued logic",
+    "simulation",
+    "computer-aided design"
+  ]
+}
