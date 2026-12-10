@@ -56,4 +56,11 @@ periods. `results/` holds the outputs and the run times (one core of a
   agrees with it on 374 of 379 decoded values of the seven layouts with up to
   six inputs; the other five lie in the last one or two clock periods, whose
   hold phase ends after the last of the 3,000 samples that QCADesigner
-  records. QCASim is 2.4 to 3.4 times faster (adder4: 479 s instead of 1,620 s).
+  records. On adder3 and adder4, whose clock periods are only 273 and 68 fs,
+  QCADesigner decodes only 38 and 37 % of the values correctly, also when
+  every time step is recorded (`coherence_vector_adders_all_steps_recorded.tsv`,
+  QCADesigner rebuilt with `number_recorded_samples = 102400` in
+  `coherence_vector.c`); QCASim reproduces the logic functions, on adder3
+  also with QCADesigner's signs of the precession terms. The cause is not
+  traced. QCASim is 2.4 to 3.4 times faster (adder4: 479 s instead of
+  1,620 s).
