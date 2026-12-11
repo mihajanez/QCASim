@@ -195,7 +195,10 @@ cancelled, the merge job reports the missing grid points; then
 ```
 
 resubmits only the unfinished tasks, which continue from their checkpoints,
-followed by a new merge. Results do not depend on how a sweep is sliced or
+followed by a new merge. The resubmitted tasks get the CPUs, partition, time
+limit and memory of the original submission unless the options are given
+again, and `--resume` refuses to run while jobs of the run are still queued or
+running. Results do not depend on how a sweep is sliced or
 resumed: the simulation is deterministic, so a merged run is identical to a
 single-process run of the same sweep.
 

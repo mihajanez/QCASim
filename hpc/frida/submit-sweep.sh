@@ -52,14 +52,15 @@ RESUME=""
 DRY_RUN=0
 EXTRA=()
 POSITIONAL=()
+SET_CPUS=0; SET_PARTITION=0; SET_TIME=0; SET_MEM=0
 
 while [[ $# -gt 0 ]]; do
     case $1 in
         -n|--tasks) TASKS=$2; shift 2 ;;
-        -c|--cpus) CPUS=$2; shift 2 ;;
-        -p|--partition) PARTITION=$2; shift 2 ;;
-        -t|--time) TIME=$2; shift 2 ;;
-        -m|--mem-per-cpu) MEM_PER_CPU=$2; shift 2 ;;
+        -c|--cpus) CPUS=$2; SET_CPUS=1; shift 2 ;;
+        -p|--partition) PARTITION=$2; SET_PARTITION=1; shift 2 ;;
+        -t|--time) TIME=$2; SET_TIME=1; shift 2 ;;
+        -m|--mem-per-cpu) MEM_PER_CPU=$2; SET_MEM=1; shift 2 ;;
         -A|--account) ACCOUNT=$2; shift 2 ;;
         --throttle) THROTTLE=$2; shift 2 ;;
         --name) NAME=$2; shift 2 ;;
@@ -82,6 +83,21 @@ if [[ -n $RESUME ]]; then
     TASKS=$QCASIM_TASKS
     NAME=$QCASIM_NAME
     KEEP_VARIANTS=${QCASIM_KEEP_VARIANTS:-0}
+    # The resubmitted tasks get the resources of the original submission
+    # unless they are given again on the command line (e.g. a longer -t).
+    [[ $SET_CPUS == 0 && -n ${QCASIM_SWEEP_CPUS:-} ]] && CPUS=$QCASIM_SWEEP_CPUS
+    [[ $SET_PARTITION == 0 && -n ${QCASIM_SWEEP_PARTITION:-} ]] && PARTITION=$QCASIM_SWEEP_PARTITION
+    [[ $SET_TIME == 0 && -n ${QCASIM_SWEEP_TIME:-} ]] && TIME=$QCASIM_SWEEP_TIME
+    [[ $SET_MEM == 0 && -n ${QCASIM_SWEEP_MEM_PER_CPU:-} ]] && MEM_PER_CPU=$QCASIM_SWEEP_MEM_PER_CPU
+    # Refuse while jobs of this run are still queued or running: their
+    # tasks would otherwise be submitted a second time.
+    if [[ $DRY_RUN == 0 && -f $RUN/jobs.txt ]] && command -v squeue >/dev/null; then
+        active=$(squeue -h -u "${USER:-$(id -un)}" -o %F 2>/dev/null | sort -u | grep -Fxf "$RUN/jobs.txt" | paste -sd' ')
+        if [[ -n $active ]]; then
+            echo "jobs of $RUN are still queued or running ($active); resume once they have ended" >&2
+            exit 1
+        fi
+    fi
     TODO=()
     last=$((TASKS - 1))
     width=${#last}  # qca-sim pads the slice index to the width of the last index
@@ -95,7 +111,7 @@ if [[ -n $RESUME ]]; then
         ARRAY=""
     else
         ARRAY=$(IFS=,; echo "${TODO[*]}")
-        echo "resubmitting ${#TODO[@]} of $TASKS tasks: $ARRAY"
+        echo "resubmitting ${#TODO[@]} of $TASKS tasks: $ARRAY ($CPUS CPUs each, partition $PARTITION)"
     fi
 else
     [[ ${#POSITIONAL[@]} -eq 2 ]] || { usage >&2; exit 2; }
@@ -131,6 +147,10 @@ QCASIM_NAME=$(printf '%q' "$NAME")
 QCASIM_TASKS=$TASKS
 QCASIM_POINTS=$POINTS
 QCASIM_KEEP_VARIANTS=$KEEP_VARIANTS
+QCASIM_SWEEP_CPUS=$CPUS
+QCASIM_SWEEP_PARTITION=$(printf '%q' "$PARTITION")
+QCASIM_SWEEP_TIME=$(printf '%q' "$TIME")
+QCASIM_SWEEP_MEM_PER_CPU=$(printf '%q' "$MEM_PER_CPU")
 QCASIM_HPC_DIR=$(printf '%q' "$HERE")
 QCASIM_IMAGE=$(printf '%q' "${QCASIM_IMAGE:-}")
 QCASIM_BIN=$(printf '%q' "${QCASIM_BIN:-}")
