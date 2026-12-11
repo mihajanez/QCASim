@@ -479,7 +479,7 @@ dependencies = [
 
 [[package]]
 name = "qca-core"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "chrono",
  "log",
@@ -496,7 +496,7 @@ dependencies = [
 
 [[package]]
 name = "qca-sim"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "clap",
  "indicatif",

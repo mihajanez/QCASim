@@ -73,7 +73,7 @@ The release binaries are statically linked, so they run on every FRIDA node
 (x86_64 nodes and the aarch64 Grace-Hopper nodes `gh[1-2]`) without modules
 or containers. Alternatives:
 
-* `install.sh --version v1.4.0` pins a release (recommended for a study, so
+* `install.sh --version v1.4.1` pins a release (recommended for a study, so
   that every run uses the same QCACore version; the version is recorded in
   every run directory and in every `.qcs` file);
 * `install.sh --build` compiles the checked-out source in a Rust container
