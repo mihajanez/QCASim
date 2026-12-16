@@ -131,6 +131,7 @@ fn run_simulation_internal(
         max_iterations: model_settings.get_max_iterations(),
         ..Default::default()
     };
+    let mut previous_clock: Option<[f64; 4]> = None;
     for i in 0..num_samples {
         if check_cancelled(cancel_rx) {
             debug!("Simulation canceled");
@@ -151,53 +152,75 @@ fn run_simulation_internal(
         trace!("Clock states: {:?}", clock_states);
         trace!("Input states: {:?}", input_states);
 
-        let mut stable = false;
-        let mut j = 0;
-        while !stable && j < model_settings.get_max_iterations() {
-            stable = true;
+        // Quasi-static sub-steps between the previous and this sample (not
+        // recorded): the clock moves in small steps, and the cells relax
+        // after each, so that the self-consistent solution is continued
+        // adiabatically instead of jumping to a distant one.
+        let substeps = model_settings.get_time_substeps().max(1);
+        let substep_clocks: Vec<[f64; 4]> = match previous_clock {
+            Some(previous) if substeps > 1 => (1..substeps)
+                .map(|k| {
+                    let t = k as f64 / substeps as f64;
+                    std::array::from_fn(|z| previous[z] + (clock_states[z] - previous[z]) * t)
+                })
+                .collect(),
+            _ => vec![],
+        };
+        previous_clock = Some(clock_states);
+        for substep_clock in substep_clocks.iter().chain(std::iter::once(&clock_states)) {
+            let mut stable = false;
+            let mut j = 0;
+            while !stable && j < model_settings.get_max_iterations() {
+                stable = true;
 
-            sim_model.pre_calculate(&clock_states, &input_states);
+                sim_model.pre_calculate(substep_clock, &input_states);
 
-            match update_order {
-                UpdateOrder::Reverse => update_indices.reverse(),
-                UpdateOrder::Random => shuffle(
-                    &mut update_indices,
-                    update_seed ^ ((i as u64) << 24) ^ (j as u64),
-                ),
-                _ => {}
-            }
-            let all = if update_order == UpdateOrder::Simultaneous {
-                sim_model.calculate_all(&update_indices)
-            } else {
-                None
-            };
-            match all {
-                Some(all_stable) => stable &= all_stable,
-                None => {
-                    for index in &update_indices {
-                        stable &= sim_model.calculate(index.clone());
+                match update_order {
+                    UpdateOrder::Reverse => update_indices.reverse(),
+                    UpdateOrder::Random => shuffle(
+                        &mut update_indices,
+                        update_seed ^ ((i as u64) << 24) ^ (j as u64),
+                    ),
+                    _ => {}
+                }
+                let all = if update_order == UpdateOrder::Simultaneous {
+                    sim_model.calculate_all(&update_indices)
+                } else {
+                    None
+                };
+                match all {
+                    Some(all_stable) => stable &= all_stable,
+                    None => {
+                        for index in &update_indices {
+                            stable &= sim_model.calculate(index.clone());
+                        }
                     }
                 }
-            }
-            if matches!(update_order, UpdateOrder::Reverse | UpdateOrder::Random) {
-                update_indices.sort();
+                if matches!(update_order, UpdateOrder::Reverse | UpdateOrder::Random) {
+                    update_indices.sort();
+                }
+
+                j += 1;
             }
 
-            j += 1;
-        }
-
-        convergence.total_iterations += j;
-        convergence.most_iterations = convergence.most_iterations.max(j);
-        if !stable {
-            if convergence.unconverged_samples == 0 {
-                warn!(
-                    "Sample {} did not converge within {} iterations",
-                    i,
-                    model_settings.get_max_iterations()
-                );
-                convergence.first_unconverged_sample = Some(i);
+            convergence.total_iterations += j;
+            convergence.most_iterations = convergence.most_iterations.max(j);
+            if substep_clock != &clock_states {
+                // A sub-step: only the final step of the sample is checked
+                // and recorded.
+                continue;
             }
-            convergence.unconverged_samples += 1;
+            if !stable {
+                if convergence.unconverged_samples == 0 {
+                    warn!(
+                        "Sample {} did not converge within {} iterations",
+                        i,
+                        model_settings.get_max_iterations()
+                    );
+                    convergence.first_unconverged_sample = Some(i);
+                }
+                convergence.unconverged_samples += 1;
+            }
         }
 
         simulation_data

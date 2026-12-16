@@ -43,6 +43,14 @@ pub trait SimulationModelSettingsTrait {
     fn get_update_seed(&self) -> u64 {
         0
     }
+    /// Number of quasi-static sub-steps per sample: the clock moves from the
+    /// previous sample's value to the current one in this many equal steps,
+    /// and the cells are relaxed to self-consistency after each of them, so
+    /// that the solution follows the adiabatic switching continuously.
+    /// Only the last sub-step is recorded. 1 = no sub-steps.
+    fn get_time_substeps(&self) -> usize {
+        1
+    }
 }
 
 /// Shape of the four clock signals.

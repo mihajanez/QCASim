@@ -54,6 +54,8 @@ struct BistableSlot {
 
 pub struct BistableModel {
     clock_states: [f64; 4],
+    /// Clock states of the previous sample (hold-phase latching).
+    previous_clock_states: [f64; 4],
     /// Slot of every cell, by layer and cell index.
     slot_index: Vec<Vec<usize>>,
     slots: Vec<BistableSlot>,
@@ -153,6 +155,19 @@ pub struct BistableModelSettings {
 
     #[serde_inline_default(0)]
     update_seed: usize,
+
+    /// Hold-phase latching: a cell whose clock is at the hold (minimum)
+    /// amplitude in this and the previous sample keeps its polarization,
+    /// because without tunnelling it cannot change its state. Off by
+    /// default (every cell takes its steady state at every sample, as in
+    /// QCASim 1.4.1 and earlier).
+    #[serde_inline_default(false)]
+    hold_latch: bool,
+
+    /// Quasi-static sub-steps per sample (see
+    /// `SimulationModelSettingsTrait::get_time_substeps`); 1 = none.
+    #[serde_inline_default(1)]
+    time_substeps: usize,
 }
 
 #[serde_inline_default]
@@ -205,6 +220,9 @@ impl SimulationModelSettingsTrait for BistableModelSettings {
     }
     fn get_update_seed(&self) -> u64 {
         self.update_seed as u64
+    }
+    fn get_time_substeps(&self) -> usize {
+        self.time_substeps.max(1)
     }
 }
 
@@ -365,9 +383,22 @@ impl BistableModel {
         stable
     }
 
+    /// Whether the cells of a clock zone are latched: hold-phase latching is
+    /// on and the zone was at the hold amplitude in this and the previous
+    /// sample (the clock values are the negated amplitudes).
+    fn latched(&self, clock_index: usize) -> bool {
+        if !self.model_settings.hold_latch {
+            return false;
+        }
+        let hold = self.clock_settings.amplitude_min
+            + 1e-9 * (self.clock_settings.amplitude_max - self.clock_settings.amplitude_min).abs();
+        -self.clock_states[clock_index] <= hold && -self.previous_clock_states[clock_index] <= hold
+    }
+
     pub fn new() -> Self {
         BistableModel {
             clock_states: [0.0, 0.0, 0.0, 0.0],
+            previous_clock_states: [f64::NEG_INFINITY; 4],
             slot_index: vec![],
             slots: vec![],
             input_slots: vec![],
@@ -663,6 +694,24 @@ impl SimulationModelTrait for BistableModel {
                     choices: None,
                 },
             },
+            OptionsEntry::Input {
+                unique_id: "hold_latch".to_string(),
+                name: "Hold-phase latching".to_string(),
+                description: "Cells whose clock is at the hold amplitude keep their polarization (no tunnelling, no change of state)".to_string(),
+                descriptor: InputDescriptor::BoolInput {},
+            },
+            OptionsEntry::Input {
+                unique_id: "time_substeps".to_string(),
+                name: "Sub-steps per sample".to_string(),
+                description: "Quasi-static sub-steps between samples: the clock moves in this many steps and the cells relax after each, so that switching is followed continuously (1 = none)".to_string(),
+                descriptor: InputDescriptor::NumberInput {
+                    min: Some(1.0),
+                    max: None,
+                    unit: None,
+                    whole_num: true,
+                    choices: None,
+                },
+            },
         ]
     }
 
@@ -910,7 +959,12 @@ impl SimulationModelTrait for BistableModel {
     }
 
     fn pre_calculate(&mut self, clock_states: &[f64; 4], input_states: &Vec<f64>) {
-        self.clock_states = *clock_states;
+        // The clock of the previous sample (or sub-step); pre_calculate is
+        // called in every iteration of a sample with the same clock.
+        if *clock_states != self.clock_states {
+            self.previous_clock_states = self.clock_states;
+            self.clock_states = *clock_states;
+        }
         for &s in &self.input_slots {
             let slot = &self.slots[s];
             if let Some(input) = slot.input {
@@ -935,7 +989,7 @@ impl SimulationModelTrait for BistableModel {
     fn calculate(&mut self, cell_ind: QCACellIndex) -> bool {
         let index = self.slot_index[cell_ind.layer][cell_ind.cell];
         let slot = &self.slots[index];
-        if !slot.simulated {
+        if !slot.simulated || self.latched(slot.clock_index) {
             return true;
         }
         // In-place orders see the states already updated in this iteration;
@@ -960,7 +1014,7 @@ impl SimulationModelTrait for BistableModel {
             return None;
         }
         let simulated: Vec<usize> = (0..self.slots.len())
-            .filter(|&s| self.slots[s].simulated)
+            .filter(|&s| self.slots[s].simulated && !self.latched(self.slots[s].clock_index))
             .collect();
         let new_distributions: Vec<[f64; 4 * MAX_COMPONENTS]> = simulated
             .par_iter()
@@ -1063,16 +1117,35 @@ mod tests {
         let a = 22.5_f64.to_radians();
         let off_axis = cell(60.0 * a.cos(), 60.0 * a.sin());
         let e = |target: &QCACell, ct: usize, cd: usize| {
-            BistableModel::determine_kink_energy((target, 0.0), &arch, ct, (&driver, 0.0), &arch, cd, 12.9)
+            BistableModel::determine_kink_energy(
+                (target, 0.0),
+                &arch,
+                ct,
+                (&driver, 0.0),
+                &arch,
+                cd,
+                12.9,
+            )
         };
         let straight = e(&in_line, 0, 0);
         let cross = e(&off_axis, 0, 1);
         assert!(straight != 0.0 && cross != 0.0);
-        assert!(straight.signum() == -cross.signum(), "{straight} vs {cross}");
+        assert!(
+            straight.signum() == -cross.signum(),
+            "{straight} vs {cross}"
+        );
         // The cross term dominates the equal-component terms off axis.
         assert!(cross.abs() > e(&off_axis, 0, 0).abs());
         // Symmetry of the Coulomb interaction.
-        let back = BistableModel::determine_kink_energy((&driver, 0.0), &arch, 1, (&off_axis, 0.0), &arch, 0, 12.9);
+        let back = BistableModel::determine_kink_energy(
+            (&driver, 0.0),
+            &arch,
+            1,
+            (&off_axis, 0.0),
+            &arch,
+            0,
+            12.9,
+        );
         assert!((back - cross).abs() < 1e-12 * cross.abs());
     }
 

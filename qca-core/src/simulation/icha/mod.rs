@@ -402,6 +402,21 @@ pub struct ICHAModelSettings {
     /// Weight of the new state in the simultaneous update (0 < w <= 1).
     #[serde_inline_default(0.5)]
     update_mixing: f64,
+
+    /// Hold-phase latching. A cell whose tunnelling energy is at or below
+    /// this value [meV] keeps its dot occupancies: without tunnelling the
+    /// occupancies commute with the Hamiltonian and cannot change, so the
+    /// cell keeps the state it switched into, whatever its neighbours do
+    /// while it is held. A negative value (the default) disables latching,
+    /// and every cell then takes the ground state of its current
+    /// Hamiltonian at every sample, as in QCASim 1.4.1 and earlier.
+    #[serde_inline_default(-1.0)]
+    hold_latch_energy: f64,
+
+    /// Quasi-static sub-steps per sample (see
+    /// `SimulationModelSettingsTrait::get_time_substeps`); 1 = none.
+    #[serde_inline_default(1)]
+    time_substeps: usize,
 }
 
 #[serde_inline_default]
@@ -471,6 +486,8 @@ const MAX_STORED_COUPLINGS: usize = 50_000_000;
 
 pub struct ICHAModel {
     clock_states: [f64; 4],
+    /// Clock states of the previous sample (hold-phase latching).
+    previous_clock_states: [f64; 4],
     model_settings: ICHAModelSettings,
     clock_generator_settings: ICHAClockGeneratorSettings,
     /// Cell of every design cell, by layer and cell index.
@@ -766,6 +783,9 @@ impl SimulationModelSettingsTrait for ICHAModelSettings {
     fn get_update_seed(&self) -> u64 {
         self.update_seed as u64
     }
+    fn get_time_substeps(&self) -> usize {
+        self.time_substeps.max(1)
+    }
 }
 
 impl ClockGeneratorSettingsTrait for ICHAClockGeneratorSettings {
@@ -793,6 +813,7 @@ impl ICHAModel {
     pub fn new() -> Self {
         ICHAModel {
             clock_states: [0.0, 0.0, 0.0, 0.0],
+            previous_clock_states: [f64::NEG_INFINITY; 4],
             model_settings: ICHAModelSettings::new(),
             clock_generator_settings: ICHAClockGeneratorSettings::new(),
             cell_index: vec![],
@@ -884,6 +905,30 @@ impl SimulationModelTrait for ICHAModel {
                 description: "Seed of the random update order (order 2)".into(),
                 descriptor: InputDescriptor::NumberInput {
                     min: Some(0.0),
+                    max: None,
+                    unit: None,
+                    whole_num: true,
+                    choices: None,
+                },
+            },
+            OptionsEntry::Input {
+                unique_id: "hold_latch_energy".into(),
+                name: "Hold latch energy".into(),
+                description: "Cells whose tunnelling energy is at or below this value (meV) keep their state (hold-phase latching); a negative value disables latching".into(),
+                descriptor: InputDescriptor::NumberInput {
+                    min: None,
+                    max: None,
+                    unit: Some("meV".into()),
+                    whole_num: false,
+                    choices: None,
+                },
+            },
+            OptionsEntry::Input {
+                unique_id: "time_substeps".into(),
+                name: "Sub-steps per sample".into(),
+                description: "Quasi-static sub-steps between samples: the clock moves in this many steps and the cells relax to self-consistency after each, so that the adiabatic switching is followed continuously and the result does not depend on the cell update order (1 = none)".into(),
+                descriptor: InputDescriptor::NumberInput {
+                    min: Some(1.0),
                     max: None,
                     unit: None,
                     whole_num: true,
@@ -1159,7 +1204,12 @@ impl SimulationModelTrait for ICHAModel {
     }
 
     fn pre_calculate(&mut self, clock_states: &[f64; 4], input_states: &Vec<f64>) {
-        self.clock_states = *clock_states;
+        // The clock of the previous sample (or sub-step); pre_calculate is
+        // called in every iteration of a sample with the same clock.
+        if *clock_states != self.clock_states {
+            self.previous_clock_states = self.clock_states;
+            self.clock_states = *clock_states;
+        }
         for &c in &self.input_cells {
             let cell = &self.cells[c];
             let input_i = cell.input.unwrap();
@@ -1196,6 +1246,7 @@ impl SimulationModelTrait for ICHAModel {
             neighbour_charges,
             &self.charges,
             &self.clock_states,
+            &self.previous_clock_states,
             &self.model_settings,
             &self.clock_generator_settings,
         );
@@ -1233,6 +1284,7 @@ impl SimulationModelTrait for ICHAModel {
                     &self.previous_charges,
                     &self.charges,
                     &self.clock_states,
+                    &self.previous_clock_states,
                     &self.model_settings,
                     &self.clock_generator_settings,
                 )
@@ -1270,6 +1322,7 @@ impl ICHAModel {
         neighbour_charges: &[f64],
         charges: &[f64],
         clock_states: &[f64; 4],
+        previous_clock_states: &[f64; 4],
         model_settings: &ICHAModelSettings,
         clock_settings: &ICHAClockGeneratorSettings,
     ) -> Vec<f64> {
@@ -1313,6 +1366,19 @@ impl ICHAModel {
         }
 
         let mut charge_probability = old_charge_probability.to_vec();
+        // Hold-phase latching: the clock value is the negated tunnelling
+        // energy; at (or below) the latch energy the cell cannot tunnel and
+        // keeps its occupancies. The first sample of the hold phase still
+        // completes the switching (the ground state as the tunnelling energy
+        // reaches the latch energy); the cell is frozen from the next sample
+        // on, until its tunnelling energy rises again.
+        let latch = model_settings.hold_latch_energy + 1e-12;
+        if model_settings.hold_latch_energy >= 0.0
+            && -clock_value <= latch
+            && -previous_clock_states[cell.clock_index] <= latch
+        {
+            return charge_probability;
+        }
         if (clock_value - clock_settings.amplitude_max).abs() >= 1e-3 {
             // H = static + clock * tunnelling, with the dot potentials on
             // the diagonal (each basis state holds one spin-up and one

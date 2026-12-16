@@ -131,6 +131,13 @@ pub struct CoherenceVectorModelSettings {
     /// lower by about time_step / relaxation_time).
     #[serde_inline_default(0)]
     energy_evaluation: usize,
+
+    /// Hold-phase latching: while the clock of a cell is at the hold
+    /// (minimum) amplitude, the cell cannot tunnel and therefore neither
+    /// relaxes nor changes its state. Off by default (relaxation towards the
+    /// instantaneous equilibrium also during the hold, as in QCADesigner).
+    #[serde_inline_default(false)]
+    hold_latch: bool,
 }
 
 #[serde_inline_default]
@@ -281,6 +288,9 @@ struct DynamicCell {
 /// Settings of a time step.
 #[derive(Clone, Copy)]
 struct StepParameters {
+    /// Clock energy at or below which a cell is latched (hold-phase
+    /// latching), if latching is on.
+    latch_gamma: Option<f64>,
     h: f64,
     tau: f64,
     temperature: f64,
@@ -685,7 +695,16 @@ impl CoherenceVectorModel {
 
         let amplitude_middle = 0.5 * (clock.amplitude_min + clock.amplitude_max) * MEV;
 
+        let latch_gamma = if settings.hold_latch {
+            Some(
+                clock.amplitude_min * MEV
+                    + 1e-9 * (clock.amplitude_max - clock.amplitude_min).abs() * MEV,
+            )
+        } else {
+            None
+        };
         let parameters = StepParameters {
+            latch_gamma,
             h,
             tau,
             temperature,
@@ -759,6 +778,7 @@ impl CoherenceVectorModel {
         parameters: &StepParameters,
     ) -> bool {
         let StepParameters {
+            latch_gamma,
             h,
             tau,
             temperature,
@@ -773,6 +793,8 @@ impl CoherenceVectorModel {
             {
                 let previous_gamma = step_gamma[cell.clock_zone];
                 let gamma = gamma[cell.clock_zone];
+                // Hold-phase latching: no tunnelling, no change of state.
+                let latched = latch_gamma.is_some_and(|g| gamma <= g && previous_gamma <= g);
 
                 // Energy that leaves the cell in this time step, from the
                 // state at its start: the change of the Hamiltonian (clock
@@ -794,8 +816,12 @@ impl CoherenceVectorModel {
                         flows[1] = lambda[0] * (gamma - previous_gamma);
                         flows[2] = 0.5 * lambda[2] * (pek - cell.previous_fields[0]);
 
-                        let next =
-                            integrate_in(lambda, pek, gamma, &lambda_ss, tau, h, runge_kutta);
+                        let next = if latched {
+                            flows[0] = 0.0;
+                            *lambda
+                        } else {
+                            integrate_in(lambda, pek, gamma, &lambda_ss, tau, h, runge_kutta)
+                        };
                         let norm =
                             (next[0] * next[0] + next[1] * next[1] + next[2] * next[2]).sqrt();
                         // The explicit integration lengthens the vector
@@ -805,7 +831,7 @@ impl CoherenceVectorModel {
                         } else {
                             next
                         };
-                        if energy_at_end {
+                        if energy_at_end && !latched {
                             let energy = -gamma * next[0] - 0.5 * pek * next[2];
                             flows[0] = (energy - steady_energy) / tau * h;
                             flows[1] = next[0] * (gamma - previous_gamma);
@@ -837,9 +863,13 @@ impl CoherenceVectorModel {
                             flows[2] += 0.5 * p * (field - cell.previous_fields[k]);
                         }
 
-                        let next =
-                            integrate_density_in(rho, &hamilton, &rho_ss, tau, h, runge_kutta);
-                        if energy_at_end {
+                        let next = if latched {
+                            flows[0] = 0.0;
+                            rho.clone()
+                        } else {
+                            integrate_density_in(rho, &hamilton, &rho_ss, tau, h, runge_kutta)
+                        };
+                        if energy_at_end && !latched {
                             let mut energy = 0.0;
                             let mut coherence = 0.0;
                             for a in 0..n {
@@ -1030,6 +1060,12 @@ impl SimulationModelTrait for CoherenceVectorModel {
                 true,
                 Some(vec!["Start of time step", "End of time step (QCADesigner-E)"]),
             ),
+            OptionsEntry::Input {
+                unique_id: "hold_latch".into(),
+                name: "Hold-phase latching".into(),
+                description: "Cells whose clock is at the hold amplitude cannot tunnel, so they neither relax nor change their state".into(),
+                descriptor: InputDescriptor::BoolInput {},
+            },
         ]
     }
 
