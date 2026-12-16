@@ -546,7 +546,13 @@ impl BistableModel {
                 -own_energy.signum() * max_magnitude
             }
         } else {
-            raw_energy(component_a, component_b)
+            // The equal-component branch above returns the negated raw sum
+            // (-signum * magnitude); the cross terms must carry the same sign
+            // convention, or a neighbour coupled across components (an
+            // off-axis neighbour, e.g. at 22.5 degrees) drives the cell into
+            // the mirrored state. Checked against the ICHA model in
+            // `cross_component_coupling_matches_icha` below.
+            -raw_energy(component_a, component_b)
         };
 
         // The sums above take the dipole of each cell as the difference
@@ -1024,6 +1030,50 @@ mod tests {
         }
         let c = 1.0 / (FOUR_PI_EPSILON * 12.9);
         c * (-same - same) / Q * 1_000.0
+    }
+
+    fn eight_dot_architecture() -> QCACellArchitecture {
+        let r = 14.0_f64;
+        QCACellArchitecture {
+            side_length: 60.0,
+            dot_diameter: 10.0,
+            dot_count: 8,
+            dot_positions: (0..8)
+                .map(|k| {
+                    let a = (45.0 * k as f64).to_radians();
+                    [r * a.cos(), r * a.sin()]
+                })
+                .collect(),
+            dot_tunnels: (0..8).map(|k| (k, (k + 1) % 8)).collect(),
+        }
+    }
+
+    #[test]
+    fn cross_component_coupling_matches_icha() {
+        // The ICHA model maps the states of a driver at the origin onto a
+        // neighbour at 60 nm in direction 0 degrees as A->A, C->D and in
+        // direction 22.5 degrees as A->C, C->A (component P2 of the driver
+        // sets component P1 of the neighbour with the opposite sign). The
+        // cross term at 22.5 degrees must therefore have the opposite sign
+        // of the equal-component term of the in-line neighbour, which
+        // makes A->A.
+        let arch = eight_dot_architecture();
+        let driver = cell(0.0, 0.0);
+        let in_line = cell(60.0, 0.0);
+        let a = 22.5_f64.to_radians();
+        let off_axis = cell(60.0 * a.cos(), 60.0 * a.sin());
+        let e = |target: &QCACell, ct: usize, cd: usize| {
+            BistableModel::determine_kink_energy((target, 0.0), &arch, ct, (&driver, 0.0), &arch, cd, 12.9)
+        };
+        let straight = e(&in_line, 0, 0);
+        let cross = e(&off_axis, 0, 1);
+        assert!(straight != 0.0 && cross != 0.0);
+        assert!(straight.signum() == -cross.signum(), "{straight} vs {cross}");
+        // The cross term dominates the equal-component terms off axis.
+        assert!(cross.abs() > e(&off_axis, 0, 0).abs());
+        // Symmetry of the Coulomb interaction.
+        let back = BistableModel::determine_kink_energy((&driver, 0.0), &arch, 1, (&off_axis, 0.0), &arch, 0, 12.9);
+        assert!((back - cross).abs() < 1e-12 * cross.abs());
     }
 
     #[test]
