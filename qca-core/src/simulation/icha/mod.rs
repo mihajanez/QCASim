@@ -1372,7 +1372,10 @@ impl ICHAModel {
     /// `SimulationModelTrait::get_state_energy_margin`): the electrostatic
     /// energies of all two-electron configurations of the cell in the field
     /// of the other cells (the diagonal of its Hamiltonian, without
-    /// tunnelling), grouped by the logic state of the configuration.
+    /// tunnelling), grouped by logic state; the lowest energy of any other
+    /// state minus the lowest energy of the cell's own state (the dominant
+    /// component of its polarization). Negative when the cell holds a state
+    /// that its neighbours do not favour (e.g. a latched cell).
     fn state_energy_margin(&self, index: usize) -> Option<f64> {
         let cell = &self.cells[index];
         let n = cell.dots;
@@ -1408,18 +1411,29 @@ impl ICHAModel {
             };
             lowest[state] = lowest[state].min(energy);
         }
-        let (best, ground) = lowest
+        // The cell's own state: the dominant component of its polarization.
+        let own = dot_probability_distribution_to_polarization(
+            &self.charges[cell.offset..cell.offset + n],
+        );
+        let (p1, p2) = (own[0], own.get(1).copied().unwrap_or(0.0));
+        if p1.abs() < 1e-6 && p2.abs() < 1e-6 {
+            return None;
+        }
+        let state = if p1.abs() >= p2.abs() {
+            usize::from(p1 > 0.0)
+        } else if p2 > 0.0 {
+            2
+        } else {
+            3
+        };
+        let own_energy = lowest[state];
+        let other = lowest
             .iter()
             .enumerate()
-            .filter(|(_, e)| e.is_finite())
-            .min_by(|a, b| a.1.total_cmp(b.1))?;
-        let next = lowest
-            .iter()
-            .enumerate()
-            .filter(|(s, e)| *s != best && e.is_finite())
+            .filter(|(s, e)| *s != state && e.is_finite())
             .map(|(_, e)| *e)
             .fold(f64::INFINITY, f64::min);
-        next.is_finite().then_some(next - ground)
+        (own_energy.is_finite() && other.is_finite()).then_some(other - own_energy)
     }
 
     /// New dot occupancies of the simulated cell `index`: the occupancies of

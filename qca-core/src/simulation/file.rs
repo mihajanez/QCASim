@@ -79,8 +79,9 @@ pub struct QCASimulationData {
 
 /// Energy margin of a cell's state at every sample (meV): how far the lowest
 /// charge configuration of any other logic state lies above the lowest
-/// configuration, in the field of the neighbouring cells; `NaN` when the
-/// model did not compute it for the sample.
+/// configuration of the cell's own state, in the field of the neighbouring
+/// cells (negative when they favour another state); `NaN` when the model did
+/// not compute it for the sample.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct QCACellStateMargins {
     pub index: QCACellIndex,

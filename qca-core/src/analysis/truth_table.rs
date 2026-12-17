@@ -342,8 +342,9 @@ pub struct RowMargin {
     /// cell does not hold a logic value firmly enough to be read.
     pub polarization: f64,
     /// Smallest energy margin of the region's samples (meV): the energy of the
-    /// lowest charge configuration of another logic state above the lowest
-    /// one, in the field of the neighbouring cells (models that report it).
+    /// lowest charge configuration of another logic state above that of the
+    /// cell's state, in the field of the neighbouring cells; negative when
+    /// the neighbours favour another state (models that report it).
     pub energy: Option<f64>,
 }
 

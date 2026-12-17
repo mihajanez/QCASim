@@ -100,7 +100,7 @@ pub fn get_analyze_logic_subcommand() -> Command {
         )
         .arg(
             Arg::new("margins")
-                .help("Also print the margins of every value: the polarization margin (how far the cell's polarization exceeds what a value needs; negative when it cannot be read) and, for models that report it, the state energy margin in meV (how far the lowest configuration of another logic state lies above the lowest)")
+                .help("Also print the margins of every value: the polarization margin (how far the cell's polarization exceeds what a value needs; negative when it cannot be read) and, for models that report it, the state energy margin in meV (how far the lowest configuration of another logic state lies above that of the cell's state; negative when the neighbours favour another state)")
                 .long("margins")
                 .short('m')
                 .action(clap::ArgAction::SetTrue),

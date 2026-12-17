@@ -127,8 +127,10 @@ pub trait SimulationModelTrait: Sync + Send {
     /// stored with the results.
     /// Energy margin (meV) of the current state of a cell: how far the lowest
     /// charge configuration of any other logic state lies above the lowest
-    /// configuration, in the field of the other cells. `None` for models
-    /// that do not compute it and for cells that are not simulated.
+    /// configuration of the cell's own state, in the field of the other
+    /// cells; negative when the neighbours favour another state (a cell held
+    /// against them). `None` for models that do not compute it and for
+    /// cells that are not simulated.
     fn get_state_energy_margin(&self, _cell_index: &QCACellIndex) -> Option<f64> {
         None
     }
