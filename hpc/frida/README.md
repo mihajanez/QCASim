@@ -73,7 +73,7 @@ The release binaries are statically linked, so they run on every FRIDA node
 (x86_64 nodes and the aarch64 Grace-Hopper nodes `gh[1-2]`) without modules
 or containers. Alternatives:
 
-* `install.sh --version v1.4.1` pins a release (recommended for a study, so
+* `install.sh --version v1.5.0` pins a release (recommended for a study, so
   that every run uses the same QCACore version; the version is recorded in
   every run directory and in every `.qcs` file);
 * `install.sh --build` compiles the checked-out source in a Rust container
@@ -234,7 +234,11 @@ flipflop-geometry    designs/flipflop.qcd    sweeps/ff-geometry.json -c 64 -t 1-
 Every sweep gets its own run directory below the campaign directory, and a
 final job writes `summary.tsv` with one line per sweep (points, missing,
 errors, fully correct variants, mean and minimum accuracy, simulation
-core-hours, wall time). `jobs.tsv` lists the job ids;
+core-hours, wall time and, from QCASim 1.5, the physically invalid,
+unconverged and numerically sensitive points, the fully correct points in
+each logic modality and the smallest polarization and energy margins). For
+figures and tables, copy the run files back and use
+`scripts/publication.py` (see the QCASim README). `jobs.tsv` lists the job ids;
 `submit-sweep.sh --resume <campaign>/<sweep>` repairs a single sweep.
 `examples/example-campaign.tsv` is a small working example.
 

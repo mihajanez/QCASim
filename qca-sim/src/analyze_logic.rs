@@ -1,6 +1,6 @@
 use clap::builder::PathBufValueParser;
 use clap::{Arg, ArgMatches, Command};
-use qca_core::analysis::truth_table::generate_truth_table;
+use qca_core::analysis::truth_table::{generate_row_margins, generate_truth_table};
 use qca_core::objects::cell::QCACellIndex;
 use qca_core::simulation::file::{read_from_file, SIMULATION_FILE_EXTENSION};
 use std::collections::HashMap;
@@ -98,6 +98,13 @@ pub fn get_analyze_logic_subcommand() -> Command {
                 .value_name("<CellIndex|CellLabel>:<ClockDelay>")
                 .action(clap::ArgAction::Append), // Allow multiple values
         )
+        .arg(
+            Arg::new("margins")
+                .help("Also print the margins of every value: the polarization margin (how far the cell's polarization exceeds what a value needs; negative when it cannot be read) and, for models that report it, the state energy margin in meV (how far the lowest configuration of another logic state lies above the lowest)")
+                .long("margins")
+                .short('m')
+                .action(clap::ArgAction::SetTrue),
+        )
 }
 
 pub fn run_analyze_logic(matches: &ArgMatches) -> Result<(), Box<dyn Error>> {
@@ -150,13 +157,44 @@ pub fn run_analyze_logic(matches: &ArgMatches) -> Result<(), Box<dyn Error>> {
     let truth_table = generate_truth_table(
         &design,
         &simulation,
-        &cells,
-        cell_clock_delay,
+        cells,
+        cell_clock_delay.clone(),
         clock_threshold,
         cell_threshold,
         value_threshold,
     );
     println!("{}", truth_table);
+
+    if matches.get_flag("margins") {
+        let margins = generate_row_margins(
+            &design,
+            &simulation,
+            cells,
+            &cell_clock_delay,
+            clock_threshold,
+            cell_threshold,
+            value_threshold,
+        );
+        println!();
+        println!("Polarization margin / state energy margin (meV)");
+        for (label, _) in &margins {
+            print!("{}\t", label);
+        }
+        let rows = margins.iter().map(|(_, v)| v.len()).max().unwrap_or(0);
+        for i in 0..rows {
+            println!();
+            for (_, values) in &margins {
+                match values.get(i).copied().flatten() {
+                    Some(m) => match m.energy {
+                        Some(e) => print!("{:+.3}/{:.3}\t", m.polarization, e),
+                        None => print!("{:+.3}\t", m.polarization),
+                    },
+                    None => print!("NaN\t"),
+                }
+            }
+        }
+        println!();
+    }
 
     Ok(())
 }

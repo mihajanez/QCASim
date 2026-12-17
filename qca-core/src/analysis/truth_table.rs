@@ -206,25 +206,25 @@ fn generate_logical_value(
         })?
 }
 
-pub fn generate_truth_table(
+/// Visits every row of every cell: `row` gets the cell's simulated
+/// polarizations, the clock region the row is read from (`None` for rows
+/// without one, e.g. a delayed output after the last region) and the
+/// cell's number of polarization components. Rows are formed as in
+/// [`generate_truth_table`].
+fn map_cell_rows<T>(
     design: &QCADesign,
     simulation: &QCASimulationData,
-    cells: &Vec<QCACellIndex>,
-    cell_clock_delay: HashMap<QCACellIndex, usize>,
+    cells: &[QCACellIndex],
+    cell_clock_delay: &HashMap<QCACellIndex, usize>,
     clock_threshold: f64,
-    logical_threshold: f64,
-    value_threshold: f64,
-) -> TruthTable {
+    row: impl Fn(&[f64], Option<&ClockRegion>, u8) -> T,
+) -> Vec<(String, Vec<T>)> {
     let mut clock_regions = generate_clock_regions(&simulation.clock_data, clock_threshold);
     clean_clock_regions(&mut clock_regions);
 
     let grouping = combination_grouping(design);
-    // Designs that select a logic modality get their cell states read in it
-    // (ternary: D is shown as C, binary: C and D are not a value); older
-    // designs keep the raw states.
-    let modality = design.simulation_settings.logic_modality;
 
-    let entries = cells
+    cells
         .iter()
         .filter_map(|cell| {
             // `cells` is supplied by the caller (e.g. a UI selection made
@@ -245,29 +245,16 @@ pub fn generate_truth_table(
             let clock_phase_shift = design_cell.clock_phase_shift;
             let clock_index = (clock_phase_shift / 90f64).round() as usize % 4;
 
-            let clock_skip_cycles = *cell_clock_delay.get(&cell).or(Some(&0)).unwrap();
+            let clock_skip_cycles = *cell_clock_delay.get(cell).unwrap_or(&0);
 
             let polarization_count = design
                 .cell_architectures
                 .get(&layer.cell_architecture_id)?
                 .dot_count
                 / 4;
-            let region_values: Vec<Option<char>> = clock_regions[clock_index]
+            let regions: Vec<&ClockRegion> = clock_regions[clock_index]
                 .iter()
                 .skip(clock_skip_cycles)
-                .map(|clock_region| {
-                    let value = generate_logical_value(
-                        cell_data.data.as_slice(),
-                        clock_region,
-                        polarization_count,
-                        logical_threshold,
-                        value_threshold,
-                    );
-                    match modality {
-                        Some(modality) => modality.normalize(value),
-                        None => value,
-                    }
-                })
                 .collect();
 
             // Collapse each combination's `num_cycles` repeated clock
@@ -277,22 +264,24 @@ pub fn generate_truth_table(
             // large clock_skip_cycles delay still needs its full share of
             // clock_regions to skip through before grouping, or it would be
             // starved of real data instead of just losing the settling tail.
-            let mut logical_data: Vec<Option<char>> = match grouping {
+            let row_regions: Vec<Option<&ClockRegion>> = match grouping {
                 Some((num_combinations, num_cycles)) => {
-                    let mut rows: Vec<Option<char>> = region_values
+                    let mut rows: Vec<Option<&ClockRegion>> = regions
                         .chunks(num_cycles)
-                        .map(|chunk| chunk.last().copied().flatten())
+                        .map(|chunk| chunk.last().copied())
                         .collect();
                     rows.truncate(num_combinations);
+                    while rows.len() < num_combinations {
+                        rows.push(None);
+                    }
                     rows
                 }
-                None => region_values,
+                None => regions.into_iter().map(Some).collect(),
             };
-            while grouping
-                .is_some_and(|(num_combinations, _)| logical_data.len() < num_combinations)
-            {
-                logical_data.push(None);
-            }
+            let values = row_regions
+                .into_iter()
+                .map(|region| row(cell_data.data.as_slice(), region, polarization_count))
+                .collect();
 
             let cell_label = if let Some(label) = &design_cell.label {
                 label.clone()
@@ -300,9 +289,152 @@ pub fn generate_truth_table(
                 cell.to_string()
             };
 
-            Some((cell_label, logical_data))
+            Some((cell_label, values))
         })
-        .collect::<Vec<_>>();
+        .collect()
+}
 
+pub fn generate_truth_table(
+    design: &QCADesign,
+    simulation: &QCASimulationData,
+    cells: &Vec<QCACellIndex>,
+    cell_clock_delay: HashMap<QCACellIndex, usize>,
+    clock_threshold: f64,
+    logical_threshold: f64,
+    value_threshold: f64,
+) -> TruthTable {
+    // Designs that select a logic modality get their cell states read in it
+    // (ternary: D is shown as C, binary: C and D are not a value); older
+    // designs keep the raw states.
+    let modality = design.simulation_settings.logic_modality;
+    let entries = map_cell_rows(
+        design,
+        simulation,
+        cells,
+        &cell_clock_delay,
+        clock_threshold,
+        |data, region, polarization_count| {
+            let value = region.and_then(|region| {
+                generate_logical_value(
+                    data,
+                    region,
+                    polarization_count,
+                    logical_threshold,
+                    value_threshold,
+                )
+            });
+            match modality {
+                Some(modality) => modality.normalize(value),
+                None => value,
+            }
+        },
+    );
     TruthTable { entries }
+}
+
+/// How firmly a row of a cell holds its logic value.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct RowMargin {
+    /// Polarization margin: the polarization component of the cell's best
+    /// logic state that is exceeded in the fraction `value_threshold` of the
+    /// samples of the clock region, minus the polarization a sample needs
+    /// to count for that state (1 - 2 * logical threshold). Negative when the
+    /// cell does not hold a logic value firmly enough to be read.
+    pub polarization: f64,
+    /// Smallest energy margin of the region's samples (meV): the energy of the
+    /// lowest charge configuration of another logic state above the lowest
+    /// one, in the field of the neighbouring cells (models that report it).
+    pub energy: Option<f64>,
+}
+
+/// Signed polarization component towards each logic state: A = -P1,
+/// B = +P1, C = +P2, D = -P2.
+fn state_components(sample: &[f64]) -> Vec<f64> {
+    match sample {
+        [p1] => vec![-p1, *p1],
+        [p1, p2, ..] => vec![-p1, *p1, *p2, -p2],
+        _ => vec![],
+    }
+}
+
+fn polarization_margin(
+    data: &[f64],
+    region: &ClockRegion,
+    polarization_count: u8,
+    logical_threshold: f64,
+    value_threshold: f64,
+) -> f64 {
+    let pc = polarization_count as usize;
+    let slice = &data[region.start * pc..(region.end * pc).min(data.len())];
+    let samples: Vec<&[f64]> = slice.chunks(pc).filter(|c| c.len() == pc).collect();
+    if samples.is_empty() {
+        return f64::NEG_INFINITY;
+    }
+    let required = 1.0 - 2.0 * logical_threshold;
+    let num_states = state_components(samples[0]).len();
+    (0..num_states)
+        .map(|state| {
+            let mut values: Vec<f64> = samples.iter().map(|s| state_components(s)[state]).collect();
+            values.sort_by(|a, b| b.total_cmp(a));
+            // The value reached by at least `value_threshold` of the samples.
+            let k =
+                ((value_threshold * values.len() as f64).ceil() as usize).clamp(1, values.len());
+            values[k - 1] - required
+        })
+        .fold(f64::NEG_INFINITY, f64::max)
+}
+
+/// Polarization and energy margins of every row of the given cells, in the
+/// rows of [`generate_truth_table`].
+pub fn generate_row_margins(
+    design: &QCADesign,
+    simulation: &QCASimulationData,
+    cells: &[QCACellIndex],
+    cell_clock_delay: &HashMap<QCACellIndex, usize>,
+    clock_threshold: f64,
+    logical_threshold: f64,
+    value_threshold: f64,
+) -> Vec<(String, Vec<Option<RowMargin>>)> {
+    let energy_by_cell: HashMap<&QCACellIndex, &Vec<f64>> = simulation
+        .state_energy_margins
+        .iter()
+        .flatten()
+        .map(|m| (&m.index, &m.margins))
+        .collect();
+    cells
+        .iter()
+        .flat_map(|cell| {
+            let energy = energy_by_cell.get(cell).copied();
+            map_cell_rows(
+                design,
+                simulation,
+                std::slice::from_ref(cell),
+                cell_clock_delay,
+                clock_threshold,
+                |data, region, polarization_count| {
+                    let region = region?;
+                    Some(RowMargin {
+                        polarization: polarization_margin(
+                            data,
+                            region,
+                            polarization_count,
+                            logical_threshold,
+                            value_threshold,
+                        ),
+                        energy: energy.and_then(|margins| {
+                            margins
+                                .get(region.start..region.end.min(margins.len()))
+                                .and_then(|values| {
+                                    values
+                                        .iter()
+                                        .copied()
+                                        .filter(|v| v.is_finite())
+                                        .reduce(f64::min)
+                                })
+                        }),
+                    })
+                },
+            )
+        })
+        .collect()
 }

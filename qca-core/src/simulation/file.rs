@@ -16,6 +16,8 @@ const SIM_METADATA_ENTRY_NAME: &str = "METADATA.json";
 const SIM_DATA_ENTRY_NAME: &str = "DATA.bin";
 /// Optional energy report (models that follow the cells' energy).
 const SIM_ENERGY_ENTRY_NAME: &str = "ENERGY.json";
+/// Optional state energy margins of the stored cells (models that report them).
+const SIM_MARGINS_ENTRY_NAME: &str = "MARGINS.json";
 
 #[serde_inline_default]
 #[derive(Serialize, Deserialize, Debug)]
@@ -49,6 +51,13 @@ pub struct QCAConvergenceReport {
     pub unconverged_samples: usize,
     /// The first of them.
     pub first_unconverged_sample: Option<usize>,
+    /// Intermediate (unrecorded) sub-steps that reached the iteration limit
+    /// without converging (`time_substeps` > 1).
+    #[serde(default)]
+    pub unconverged_substeps: usize,
+    /// The sample whose sub-steps first did not converge.
+    #[serde(default)]
+    pub first_unconverged_substep_sample: Option<usize>,
     /// Warnings of the model (e.g. a diverging time integration).
     pub warnings: Vec<String>,
 }
@@ -63,6 +72,19 @@ pub struct QCASimulationData {
     pub clock_data: [Vec<f64>; 4],
     pub cells_data: Vec<QCACellData>,
     pub energy: Option<QCAEnergyReport>,
+    /// State energy margin of each stored cell at every sample (models that
+    /// report it, see `SimulationModelTrait::get_state_energy_margin`).
+    pub state_energy_margins: Option<Vec<QCACellStateMargins>>,
+}
+
+/// Energy margin of a cell's state at every sample (meV): how far the lowest
+/// charge configuration of any other logic state lies above the lowest
+/// configuration, in the field of the neighbouring cells; `NaN` when the
+/// model did not compute it for the sample.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct QCACellStateMargins {
+    pub index: QCACellIndex,
+    pub margins: Vec<f64>,
 }
 
 impl QCACellData {
@@ -94,6 +116,7 @@ impl QCASimulationData {
             cells_data: Vec::new(),
             metadata: QCASimulationMetadata::new(),
             energy: None,
+            state_energy_margins: None,
         }
     }
 }
@@ -208,6 +231,21 @@ pub fn write_to_file(
         write_slice(&mut builder, SIM_ENERGY_ENTRY_NAME, energy_raw)?;
     }
 
+    if let Some(margins) = &simulation_data.state_energy_margins {
+        // NaN is not valid JSON: samples without a margin are written as null.
+        let value: Vec<serde_json::Value> = margins
+            .iter()
+            .map(|m| {
+                serde_json::json!({
+                    "index": m.index,
+                    "margins": m.margins.iter().map(|v| v.is_finite().then_some(*v)).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        let margins_raw = serde_json::to_vec(&value).map_err(|error| error.to_string())?;
+        write_slice(&mut builder, SIM_MARGINS_ENTRY_NAME, margins_raw)?;
+    }
+
     builder.into_inner().map_err(|error| error.to_string())?;
 
     Ok(())
@@ -221,6 +259,7 @@ pub fn read_from_file(file: File) -> Result<(QCADesign, QCASimulationData), Stri
     let mut metadata: Option<QCASimulationMetadata> = None;
     let mut sim_data: Option<Vec<u8>> = None;
     let mut energy: Option<QCAEnergyReport> = None;
+    let mut state_energy_margins: Option<Vec<QCACellStateMargins>> = None;
 
     for entry in entries {
         let mut entry = entry.map_err(|error| error.to_string())?;
@@ -263,6 +302,32 @@ pub fn read_from_file(file: File) -> Result<(QCADesign, QCASimulationData), Stri
                         .map_err(|error| error.to_string())?,
                 );
             }
+            SIM_MARGINS_ENTRY_NAME => {
+                #[derive(Deserialize)]
+                struct Entry {
+                    index: QCACellIndex,
+                    margins: Vec<Option<f64>>,
+                }
+                let mut contents = String::new();
+                let _ = entry
+                    .read_to_string(&mut contents)
+                    .map_err(|error| error.to_string())?;
+                let entries = serde_json::from_str::<Vec<Entry>>(contents.as_str())
+                    .map_err(|error| error.to_string())?;
+                state_energy_margins = Some(
+                    entries
+                        .into_iter()
+                        .map(|e| QCACellStateMargins {
+                            index: e.index,
+                            margins: e
+                                .margins
+                                .into_iter()
+                                .map(|v| v.unwrap_or(f64::NAN))
+                                .collect(),
+                        })
+                        .collect(),
+                );
+            }
             _ => {}
         }
     }
@@ -273,6 +338,7 @@ pub fn read_from_file(file: File) -> Result<(QCADesign, QCASimulationData), Stri
                 let mut simulation = QCASimulationData::new();
                 simulation.metadata = metadata;
                 simulation.energy = energy;
+                simulation.state_energy_margins = state_energy_margins;
                 read_sim_stream(&mut simulation, &design, sim_data)
                     .map_err(|error| error.to_string())?;
                 Ok((design, simulation))

@@ -21,7 +21,7 @@ use std::str::FromStr;
 /// State letters in the order of the input state indices (0, 1, 2, 3).
 pub const STATE_LETTERS: [char; 4] = ['A', 'B', 'C', 'D'];
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum LogicModality {
     Binary,

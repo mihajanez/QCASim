@@ -2,8 +2,10 @@ use crate::analyze_logic::{get_analyze_logic_subcommand, run_analyze_logic};
 use crate::check::{get_check_subcommand, run_check};
 use crate::convert::{get_convert_subcommand, run_convert};
 use crate::export::{get_export_subcommand, run_export};
+use crate::numerics::{get_numerics_subcommand, run_numerics};
 use crate::robustness::{get_robustness_subcommand, run_robustness};
 use crate::sim::{get_sim_subcommand, run_sim};
+use crate::verify::{get_verify_subcommand, run_verify};
 use clap::builder::{PathBufValueParser, PossibleValuesParser};
 use clap::{Arg, Command};
 use qca_core::get_qca_core_version;
@@ -15,8 +17,10 @@ mod analyze_logic;
 mod check;
 mod convert;
 mod export;
+mod numerics;
 mod robustness;
 mod sim;
+mod verify;
 
 fn main() -> Result<(), Box<dyn Error>> {
     let version = Box::leak(Box::new(get_qca_core_version())).as_str();
@@ -29,6 +33,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         .subcommand(get_convert_subcommand())
         .subcommand(get_check_subcommand())
         .subcommand(get_export_subcommand())
+        .subcommand(get_numerics_subcommand())
+        .subcommand(get_verify_subcommand())
         .arg(
             Arg::new("log_file")
                 .short('l')
@@ -64,6 +70,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         Some(("convert", matches)) => run_convert(matches),
         Some(("check", matches)) => run_check(matches),
         Some(("export", matches)) => run_export(matches),
+        Some(("numerics", matches)) => run_numerics(matches),
+        Some(("verify", matches)) => run_verify(matches),
         _ => Err("Invalid command".into()),
     }
 }

@@ -1,5 +1,8 @@
 use super::{CellType, QCACellArchitecture, QCACellIndex, QCALayer, SimulationModelTrait};
-use crate::objects::cell::{polarization_to_dot_probability_distribution, QCACell};
+use crate::objects::cell::{
+    dot_probability_distribution_to_polarization, polarization_to_dot_probability_distribution,
+    QCACell,
+};
 use crate::simulation::model::{
     ClockGeneratorSettingsTrait, ClockWaveform, SimulationModelSettingsTrait, UpdateOrder,
 };
@@ -1308,29 +1311,27 @@ impl SimulationModelTrait for ICHAModel {
         let cell = &self.cells[self.cell_index[cell_ind.layer][cell_ind.cell]];
         self.charges[cell.offset..cell.offset + cell.dots].to_vec()
     }
+
+    fn get_state_energy_margin(&self, cell_ind: &QCACellIndex) -> Option<f64> {
+        let index = self.cell_index[cell_ind.layer][cell_ind.cell];
+        if !self.cells[index].simulated {
+            return None;
+        }
+        self.state_energy_margin(index)
+    }
 }
 
 impl ICHAModel {
-    /// New dot occupancies of the simulated cell `index`: the occupancies of
-    /// the ground state of its Hamiltonian in the potential of all other
-    /// cells (`neighbour_charges`), mixed with its current occupancies
-    /// (`charges`) in the simultaneous update order.
-    fn ground_state(
+    /// Potential of all other cells at the dots of cell `index`.
+    fn dot_potential(
         cells: &[ICHACell],
         source_dots: &[SourceDot],
         index: usize,
         neighbour_charges: &[f64],
-        charges: &[f64],
-        clock_states: &[f64; 4],
-        previous_clock_states: &[f64; 4],
         model_settings: &ICHAModelSettings,
-        clock_settings: &ICHAClockGeneratorSettings,
     ) -> Vec<f64> {
         let cell = &cells[index];
         let n = cell.dots;
-        let old_charge_probability = &charges[cell.offset..cell.offset + n];
-        let clock_value = clock_states[cell.clock_index];
-
         // Potential of the other cells at the cell's dots. Each neighbour's
         // dots are placed with its own layer (height) and dot layout, and
         // neutralized with its own background charge: designs may mix
@@ -1364,6 +1365,85 @@ impl ICHAModel {
                 }
             }
         }
+        dot_potential
+    }
+
+    /// Energy margin of the state of cell `index` (see
+    /// `SimulationModelTrait::get_state_energy_margin`): the electrostatic
+    /// energies of all two-electron configurations of the cell in the field
+    /// of the other cells (the diagonal of its Hamiltonian, without
+    /// tunnelling), grouped by the logic state of the configuration.
+    fn state_energy_margin(&self, index: usize) -> Option<f64> {
+        let cell = &self.cells[index];
+        let n = cell.dots;
+        let potential = Self::dot_potential(
+            &self.cells,
+            &self.source_dots,
+            index,
+            &self.charges,
+            &self.model_settings,
+        );
+        // Lowest energy of each logic state A, B, C, D.
+        let mut lowest = [f64::INFINITY; 4];
+        for j in 0..n * n {
+            let (up, down) = (cell.basis_up[j], cell.basis_down[j]);
+            let energy = cell.static_diagonal[j] + potential[up] + potential[down];
+            let mut occupancy = vec![0.0; n];
+            occupancy[up] += 1.0;
+            occupancy[down] += 1.0;
+            let polarization = dot_probability_distribution_to_polarization(&occupancy);
+            let (p1, p2) = (polarization[0], polarization.get(1).copied().unwrap_or(0.0));
+            let state = if p1.abs() < 1e-9 && p2.abs() < 1e-9 {
+                continue;
+            } else if p1.abs() >= p2.abs() {
+                if p1 > 0.0 {
+                    1
+                } else {
+                    0
+                }
+            } else if p2 > 0.0 {
+                2
+            } else {
+                3
+            };
+            lowest[state] = lowest[state].min(energy);
+        }
+        let (best, ground) = lowest
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.is_finite())
+            .min_by(|a, b| a.1.total_cmp(b.1))?;
+        let next = lowest
+            .iter()
+            .enumerate()
+            .filter(|(s, e)| *s != best && e.is_finite())
+            .map(|(_, e)| *e)
+            .fold(f64::INFINITY, f64::min);
+        next.is_finite().then_some(next - ground)
+    }
+
+    /// New dot occupancies of the simulated cell `index`: the occupancies of
+    /// the ground state of its Hamiltonian in the potential of all other
+    /// cells (`neighbour_charges`), mixed with its current occupancies
+    /// (`charges`) in the simultaneous update order.
+    fn ground_state(
+        cells: &[ICHACell],
+        source_dots: &[SourceDot],
+        index: usize,
+        neighbour_charges: &[f64],
+        charges: &[f64],
+        clock_states: &[f64; 4],
+        previous_clock_states: &[f64; 4],
+        model_settings: &ICHAModelSettings,
+        clock_settings: &ICHAClockGeneratorSettings,
+    ) -> Vec<f64> {
+        let cell = &cells[index];
+        let n = cell.dots;
+        let old_charge_probability = &charges[cell.offset..cell.offset + n];
+        let clock_value = clock_states[cell.clock_index];
+
+        let dot_potential =
+            Self::dot_potential(cells, source_dots, index, neighbour_charges, model_settings);
 
         let mut charge_probability = old_charge_probability.to_vec();
         // Hold-phase latching: the clock value is the negated tunnelling

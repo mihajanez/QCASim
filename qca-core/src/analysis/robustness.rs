@@ -13,9 +13,11 @@
 //! Slurm job array, and whose partial run files are combined afterwards with
 //! [`merge_runs`].
 
-use crate::analysis::truth_table::generate_truth_table;
+use crate::analysis::fsm::{CompiledFsm, FsmSpec};
+use crate::analysis::truth_table::{generate_row_margins, generate_truth_table};
 use crate::design::file::QCADesign;
-use crate::objects::cell::{CellType, QCACellIndex};
+use crate::design::geometry::{check_dot_geometry, DEFAULT_MIN_DOT_CLEARANCE};
+use crate::objects::cell::{polarization_to_dot_probability_distribution, CellType, QCACellIndex};
 use crate::objects::modality::LogicModality;
 use crate::simulation::file::{write_to_file, QCASimulationData};
 use crate::simulation::models::{create_sim_model, prepare_simulation};
@@ -23,7 +25,7 @@ use crate::simulation::settings::{InputDescriptor, OptionsEntry};
 use crate::simulation::{run_simulation_async, SimulationCancelRequest, SimulationProgress};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -65,6 +67,54 @@ enum SweepTarget {
     Clock(String),
     /// Random fabrication defects of the simulated cells (Monte Carlo).
     Defect(DefectKind),
+    /// One defective normal cell, by its position in the list of normal
+    /// cells (`defects.cell`; -1: none), or a second, missing one
+    /// (`defects.cell2`), for the exhaustive enumeration of single and
+    /// double defects.
+    DefectCell(u8),
+    /// What happens to the `defects.cell` cell: 0 missing, 1 to 4 stuck at
+    /// A, B, C or D (`defects.kind`).
+    DefectType,
+}
+
+/// Names of the values of `defects.kind`.
+pub const DEFECT_TYPE_NAMES: [&str; 5] = [
+    "missing",
+    "stuck at A",
+    "stuck at B",
+    "stuck at C",
+    "stuck at D",
+];
+
+/// A normal cell that `defects.cell` can make defective.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct DefectCellInfo {
+    /// Value of `defects.cell` that selects the cell.
+    pub ordinal: usize,
+    pub index: QCACellIndex,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub position: [f64; 2],
+}
+
+/// The normal cells of a design, in layer and cell order: the cells that
+/// `defects.cell` and `defects.cell2` select (inputs, outputs and fixed
+/// cells model the environment and the observation of the circuit).
+pub fn defect_cells(design: &QCADesign) -> Vec<DefectCellInfo> {
+    let mut cells = Vec::new();
+    for (l, layer) in design.layers.iter().enumerate() {
+        for (c, cell) in layer.cells.iter().enumerate() {
+            if cell.typ == CellType::Normal {
+                cells.push(DefectCellInfo {
+                    ordinal: cells.len(),
+                    index: QCACellIndex::new(l, c),
+                    label: cell.label.clone(),
+                    position: cell.position,
+                });
+            }
+        }
+    }
+    cells
 }
 
 /// Random defects applied to the normal and output cells of a variant; the
@@ -98,6 +148,9 @@ impl FromStr for SweepTarget {
                 "rotation" => Ok(SweepTarget::Defect(DefectKind::Rotation)),
                 "missing" => Ok(SweepTarget::Defect(DefectKind::Missing)),
                 "seed" => Ok(SweepTarget::Defect(DefectKind::Seed)),
+                "cell" => Ok(SweepTarget::DefectCell(0)),
+                "cell2" => Ok(SweepTarget::DefectCell(1)),
+                "kind" => Ok(SweepTarget::DefectType),
                 _ => Err(invalid()),
             },
             "geometry" => {
@@ -229,7 +282,10 @@ fn get_parameter(design: &QCADesign, target: &SweepTarget) -> Result<f64, String
             .get(*layer)
             .map(|layer| layer.z_position)
             .ok_or_else(|| format!("Layer {} does not exist", layer)),
-        SweepTarget::CellOffset { .. } | SweepTarget::Defect(_) => Ok(0.0),
+        SweepTarget::CellOffset { .. } | SweepTarget::Defect(_) | SweepTarget::DefectType => {
+            Ok(0.0)
+        }
+        SweepTarget::DefectCell(_) => Ok(-1.0),
         SweepTarget::Model(key) | SweepTarget::Clock(key) => {
             let model_id = selected_model_id(design)?;
             let settings = design
@@ -311,7 +367,7 @@ fn set_parameter(design: &mut QCADesign, target: &SweepTarget, value: f64) -> Re
             }
         }
         // Applied together, after all other parameters (create_variant).
-        SweepTarget::Defect(_) => {}
+        SweepTarget::Defect(_) | SweepTarget::DefectCell(_) | SweepTarget::DefectType => {}
         SweepTarget::Model(key) | SweepTarget::Clock(key) => {
             let clock = matches!(target, SweepTarget::Clock(_));
             let model_id = selected_model_id(design)?;
@@ -357,12 +413,81 @@ fn create_variant(
             .find(|(target, _)| **target == SweepTarget::Defect(kind))
             .map_or(0.0, |(_, value)| *value)
     };
+    let value_of = |wanted: &SweepTarget, default: f64| {
+        ordered
+            .iter()
+            .find(|(target, _)| *target == wanted)
+            .map_or(default, |(_, value)| *value)
+    };
+    // Targeted defects: the cells are chosen on the variant before random
+    // defects (which keep the cell indices until they remove cells).
+    let candidates = defect_cells(&design);
+    let mut remove: HashSet<(usize, usize)> = HashSet::new();
+    let kind = value_of(&SweepTarget::DefectType, 0.0);
+    for (slot, kind) in [(0u8, kind), (1u8, 0.0)] {
+        let ordinal = value_of(&SweepTarget::DefectCell(slot), -1.0);
+        if ordinal < -0.5 {
+            continue;
+        }
+        let name = if slot == 0 {
+            "defects.cell"
+        } else {
+            "defects.cell2"
+        };
+        if (ordinal - ordinal.round()).abs() > 1e-9 {
+            return Err(format!("{} must be a whole number, not {}", name, ordinal));
+        }
+        let cell = candidates.get(ordinal.round() as usize).ok_or_else(|| {
+            format!(
+                "{} = {} does not exist: the design has {} normal cells (0 to {})",
+                name,
+                ordinal,
+                candidates.len(),
+                candidates.len() as i64 - 1
+            )
+        })?;
+        let (l, c) = (cell.index.layer, cell.index.cell);
+        match kind.round() as i64 {
+            _ if (kind - kind.round()).abs() > 1e-9 || kind < -0.5 => {
+                return Err(format!("defects.kind must be 0 to 4, not {}", kind));
+            }
+            0 => {
+                remove.insert((l, c));
+            }
+            k @ 1..=4 => {
+                let polarization_count = design
+                    .cell_architectures
+                    .get(&design.layers[l].cell_architecture_id)
+                    .map_or(1, |a| (a.dot_count / 4) as usize);
+                let polarization: Vec<f64> = match (k, polarization_count) {
+                    (1, 1) => vec![-1.0],
+                    (2, 1) => vec![1.0],
+                    (1, _) => vec![-1.0, 0.0],
+                    (2, _) => vec![1.0, 0.0],
+                    (3, 2..) => vec![0.0, 1.0],
+                    (4, 2..) => vec![0.0, -1.0],
+                    _ => {
+                        return Err(format!(
+                            "A four-dot cell cannot be {}",
+                            DEFECT_TYPE_NAMES[k as usize]
+                        ))
+                    }
+                };
+                let cell = &mut design.layers[l].cells[c];
+                cell.typ = CellType::Fixed;
+                cell.dot_probability_distribution =
+                    polarization_to_dot_probability_distribution(&polarization);
+            }
+            _ => return Err(format!("defects.kind must be 0 to 4, not {}", kind)),
+        }
+    }
     apply_defects(
         &mut design,
         defect(DefectKind::Displacement),
         defect(DefectKind::Rotation),
         defect(DefectKind::Missing),
         defect(DefectKind::Seed),
+        &remove,
     )?;
     Ok(design)
 }
@@ -398,6 +523,7 @@ fn apply_defects(
     rotation: f64,
     missing: f64,
     seed: f64,
+    remove: &HashSet<(usize, usize)>,
 ) -> Result<(), String> {
     if displacement < 0.0 || rotation < 0.0 {
         return Err("Defect standard deviations must not be negative".into());
@@ -405,13 +531,16 @@ fn apply_defects(
     if !(0.0..=1.0).contains(&missing) {
         return Err("The probability of a missing cell must lie between 0 and 1".into());
     }
-    if displacement == 0.0 && rotation == 0.0 && missing == 0.0 {
+    if displacement == 0.0 && rotation == 0.0 && missing == 0.0 && remove.is_empty() {
         return Ok(());
     }
     let seed = seed.round().max(0.0) as u64;
     for (l, layer) in design.layers.iter_mut().enumerate() {
         let mut kept = Vec::with_capacity(layer.cells.len());
         for (c, mut cell) in std::mem::take(&mut layer.cells).into_iter().enumerate() {
+            if remove.contains(&(l, c)) {
+                continue;
+            }
             if !matches!(cell.typ, CellType::Normal | CellType::Output) {
                 kept.push(cell);
                 continue;
@@ -455,6 +584,9 @@ pub enum ExpectedBehavior {
     /// Ternary toggle flip-flop with synchronous reset (columns T, R, Q); scored sequentially:
     /// R = -1 (A) resets Q to -1, otherwise (R = +1) T = -1 holds, T = +1 toggles and T = 0 clears Q to 0.
     TernaryFlipflop,
+    /// A finite-state machine given in the configuration (`fsm`), see
+    /// [`crate::analysis::fsm`].
+    Fsm,
 }
 
 /// `analyze_truth.py`'s `_equivariance`: in ternary logic the states C and D
@@ -524,7 +656,7 @@ impl ExpectedBehavior {
     /// Checks that the stored cell count matches what the comparison expects.
     fn validate_columns(&self, columns: usize) -> Result<(), String> {
         let ok = match self {
-            ExpectedBehavior::Reference => columns >= 1,
+            ExpectedBehavior::Reference | ExpectedBehavior::Fsm => columns >= 1,
             ExpectedBehavior::Wire | ExpectedBehavior::Inverter => columns >= 2,
             ExpectedBehavior::Majority => columns == 4,
             ExpectedBehavior::MemoryCell
@@ -535,7 +667,7 @@ impl ExpectedBehavior {
             return Ok(());
         }
         let expected = match self {
-            ExpectedBehavior::Reference => "at least 1 input/output cell",
+            ExpectedBehavior::Reference | ExpectedBehavior::Fsm => "at least 1 input/output cell",
             ExpectedBehavior::Wire | ExpectedBehavior::Inverter => {
                 "at least 2 input/output cells (input first)"
             }
@@ -548,6 +680,15 @@ impl ExpectedBehavior {
             "The selected expected behaviour needs {}, but the design has {}",
             expected, columns
         ))
+    }
+
+    /// Whether the rows are scored as a sequence (each row depends on the
+    /// previous ones), so that rows cannot be scored on their own.
+    pub fn is_sequential(&self) -> bool {
+        matches!(
+            self,
+            ExpectedBehavior::Flipflop1 | ExpectedBehavior::TernaryFlipflop | ExpectedBehavior::Fsm
+        )
     }
 
     /// Logic modalities the comparison is defined for.
@@ -628,6 +769,7 @@ impl ExpectedBehavior {
                 _ => 1.0,
             },
             ExpectedBehavior::TernaryFlipflop => unreachable!("scored sequentially in score_table"),
+            ExpectedBehavior::Fsm => unreachable!("scored by the finite-state machine"),
         }
     }
 }
@@ -762,6 +904,99 @@ fn table_accuracy(
     score_table(behavior, table, reference, output_columns).0
 }
 
+/// Everything needed to score the truth table of a variant.
+#[derive(Clone, Debug)]
+pub struct Scorer {
+    pub behavior: ExpectedBehavior,
+    pub reference: Option<TruthTableData>,
+    /// Whether each column is an output.
+    pub output_columns: Vec<bool>,
+    pub fsm: Option<CompiledFsm>,
+}
+
+impl Scorer {
+    /// Table accuracy and row accuracies in the given logic modality.
+    pub fn score(&self, modality: LogicModality, table: &TruthTableData) -> (f64, Vec<f64>) {
+        match (&self.fsm, self.behavior) {
+            (Some(fsm), ExpectedBehavior::Fsm) => {
+                let verdict = fsm.verify(modality, &table.rows);
+                (verdict.accuracy(), verdict.row_accuracy)
+            }
+            _ => score_table_in(
+                modality,
+                self.behavior,
+                table,
+                self.reference.as_ref(),
+                &self.output_columns,
+            ),
+        }
+    }
+
+    /// Accuracy in every logic modality up to the design's own: the rows
+    /// whose inputs are all values of the modality, scored in it (binary
+    /// rows of a ternary or quaternary sweep, ternary rows of a quaternary
+    /// one). Sequential behaviours are scored only when the whole input
+    /// sequence lies in the modality.
+    pub fn score_modalities(
+        &self,
+        design_modality: LogicModality,
+        table: &TruthTableData,
+    ) -> BTreeMap<LogicModality, f64> {
+        let mut scores = BTreeMap::new();
+        let inputs: Vec<usize> = (0..self.output_columns.len())
+            .filter(|&c| !self.output_columns[c])
+            .collect();
+        // Rows whose inputs are read from the nominal design in reference mode.
+        let input_rows = match (&self.reference, self.behavior) {
+            (Some(reference), ExpectedBehavior::Reference) => &reference.rows,
+            _ => &table.rows,
+        };
+        for modality in LogicModality::ALL {
+            if modality.num_states() > design_modality.num_states()
+                || !self.behavior.supported_modalities().contains(&modality)
+            {
+                continue;
+            }
+            let letters = modality.letters();
+            let selected: Vec<usize> = (0..input_rows.len())
+                .filter(|&i| {
+                    inputs.iter().all(|&c| {
+                        input_rows[i]
+                            .get(c)
+                            .copied()
+                            .flatten()
+                            .is_none_or(|v| letters.contains(&v))
+                    })
+                })
+                .collect();
+            if selected.is_empty() {
+                continue;
+            }
+            if selected.len() == input_rows.len() {
+                scores.insert(modality, self.score(modality, table).0);
+                continue;
+            }
+            if self.behavior.is_sequential() {
+                continue;
+            }
+            let pick = |t: &TruthTableData| TruthTableData {
+                rows: selected
+                    .iter()
+                    .map(|&i| t.rows.get(i).cloned().unwrap_or_default())
+                    .collect(),
+            };
+            let sub = Scorer {
+                behavior: self.behavior,
+                reference: self.reference.as_ref().map(pick),
+                output_columns: self.output_columns.clone(),
+                fsm: None,
+            };
+            scores.insert(modality, sub.score(modality, &pick(table)).0);
+        }
+        scores
+    }
+}
+
 #[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq)]
 pub struct TruthTableThresholds {
     pub clock: f64,
@@ -769,7 +1004,7 @@ pub struct TruthTableThresholds {
     pub value: f64,
 }
 
-fn compute_truth_table(
+pub(crate) fn compute_truth_table(
     design: &QCADesign,
     simulation: &QCASimulationData,
     delays: &HashMap<QCACellIndex, usize>,
@@ -819,7 +1054,7 @@ fn stored_cells(design: &QCADesign) -> Vec<(QCACellIndex, String, bool)> {
 }
 
 /// Resolves `<CellIndex|CellLabel>` keys, like `qca-sim truth -d`.
-fn resolve_cell_delays(
+pub(crate) fn resolve_cell_delays(
     design: &QCADesign,
     delays: &HashMap<String, usize>,
 ) -> Result<HashMap<QCACellIndex, usize>, String> {
@@ -919,6 +1154,82 @@ pub struct RobustnessConfig {
     /// Only simulate this slice of the sweep (see [`SweepSlice`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slice: Option<SweepSlice>,
+    /// Smallest gap between the surfaces of two dots (nm) a variant must
+    /// keep; variants whose dots overlap or are closer are recorded as
+    /// physically invalid and not simulated. `null` turns the check off.
+    #[serde(default = "default_min_dot_clearance")]
+    pub min_dot_clearance: Option<f64>,
+    /// Numerical checks of every variant (other cell update orders, finer
+    /// time steps).
+    #[serde(default, skip_serializing_if = "SensitivityConfig::is_empty")]
+    pub sensitivity: SensitivityConfig,
+    /// The finite-state machine of `expected_behavior: fsm`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fsm: Option<FsmSpec>,
+}
+
+fn default_min_dot_clearance() -> Option<f64> {
+    Some(DEFAULT_MIN_DOT_CLEARANCE)
+}
+
+/// Numerical sensitivity checks: each variant is simulated again with
+/// every listed cell update order and with `substep_factor` times as many
+/// time sub-steps, and its outputs are compared with those of its own
+/// simulation. A result that changes is an artefact of the numerics, not a
+/// property of the circuit.
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
+pub struct SensitivityConfig {
+    /// Update orders to compare with (0 sequential, 1 reverse, 2 random,
+    /// 3 simultaneous); the variant's own order is skipped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub update_orders: Vec<usize>,
+    /// Compare with `time_substeps` multiplied by this factor (> 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub substep_factor: Option<usize>,
+}
+
+impl SensitivityConfig {
+    pub fn is_empty(&self) -> bool {
+        self.update_orders.is_empty() && self.substep_factor.is_none_or(|f| f <= 1)
+    }
+}
+
+/// One numerical check of a variant.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct SensitivityCheck {
+    /// The changed setting, e.g. `update_order=3` or `time_substeps=8`.
+    pub setting: String,
+    /// Rows whose output values differ from the variant's own simulation.
+    pub differing_rows: usize,
+    /// Samples (and sub-steps) of the check's simulation that did not converge.
+    #[serde(default)]
+    pub unconverged: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Results of the numerical checks of a variant.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct SensitivityResult {
+    pub checks: Vec<SensitivityCheck>,
+    /// Whether any check changed an output.
+    pub sensitive: bool,
+}
+
+/// Margins of the output values of a variant, over all output cells and
+/// rows with a clock region.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct PointMargins {
+    /// Smallest polarization margin (see `RowMargin::polarization`);
+    /// negative when an output value cannot be read.
+    pub polarization_min: f64,
+    pub polarization_mean: f64,
+    /// Smallest state energy margin of the outputs (meV), for models that
+    /// report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub energy_min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub energy_mean: Option<f64>,
 }
 
 impl RobustnessConfig {
@@ -935,6 +1246,9 @@ impl RobustnessConfig {
             && self.expected_behavior == other.expected_behavior
             && self.cell_clock_delays == other.cell_clock_delays
             && self.thresholds == other.thresholds
+            && self.min_dot_clearance == other.min_dot_clearance
+            && self.sensitivity == other.sensitivity
+            && self.fsm == other.fsm
     }
 }
 
@@ -964,6 +1278,32 @@ pub struct SweepPoint {
     /// iteration limit (their states, and so the score, are unreliable).
     #[serde(default)]
     pub unconverged_samples: usize,
+    /// Intermediate time sub-steps that did not converge.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unconverged_substeps: usize,
+    /// Why the variant is physically invalid (e.g. overlapping dots); such
+    /// points are not simulated and have no accuracy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalid: Option<String>,
+    /// Accuracy in each logic modality the inputs cover (see
+    /// [`Scorer::score_modalities`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub modality_accuracy: BTreeMap<LogicModality, f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub margins: Option<PointMargins>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensitivity: Option<SensitivityResult>,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+impl SweepPoint {
+    /// Whether the point was simulated and every row is correct.
+    pub fn is_correct(&self) -> bool {
+        self.accuracy.is_some_and(|a| a >= 1.0 - 1e-9)
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -986,6 +1326,9 @@ pub struct RobustnessResult {
     pub points: Vec<SweepPoint>,
     pub cancelled: bool,
     pub duration_ms: u64,
+    /// The cells `defects.cell` selects (sweeps over it).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub defect_cells: Vec<DefectCellInfo>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -1160,10 +1503,187 @@ struct SweepContext {
     nominal: QCADesign,
     x_target: SweepTarget,
     y_target: Option<SweepTarget>,
-    delays: HashMap<QCACellIndex, usize>,
-    reference: Option<TruthTableData>,
-    output_columns: Vec<bool>,
+    scorer: Scorer,
     app_version: String,
+}
+
+/// Output columns of the variant's stored cells (by label, so that removed
+/// cells do not shift them) and the clock delays resolved on the variant.
+fn variant_cells(
+    design: &QCADesign,
+    delays: &HashMap<String, usize>,
+) -> Result<(Vec<QCACellIndex>, HashMap<QCACellIndex, usize>), String> {
+    let outputs = stored_cells(design)
+        .into_iter()
+        .filter(|(_, _, out)| *out)
+        .map(|(index, _, _)| index)
+        .collect();
+    Ok((outputs, resolve_cell_delays(design, delays)?))
+}
+
+/// Margins of the output values of a simulated variant.
+fn point_margins(
+    design: &QCADesign,
+    simulation: &QCASimulationData,
+    outputs: &[QCACellIndex],
+    delays: &HashMap<QCACellIndex, usize>,
+    thresholds: TruthTableThresholds,
+) -> Option<PointMargins> {
+    let rows: Vec<_> = generate_row_margins(
+        design,
+        simulation,
+        outputs,
+        delays,
+        thresholds.clock,
+        thresholds.logical,
+        thresholds.value,
+    )
+    .into_iter()
+    .flat_map(|(_, rows)| rows.into_iter().flatten())
+    .collect();
+    let polarization: Vec<f64> = rows
+        .iter()
+        .map(|m| m.polarization)
+        .filter(|v| v.is_finite())
+        .collect();
+    if polarization.is_empty() {
+        return None;
+    }
+    let energy: Vec<f64> = rows.iter().filter_map(|m| m.energy).collect();
+    let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+    Some(PointMargins {
+        polarization_min: polarization.iter().copied().fold(f64::INFINITY, f64::min),
+        polarization_mean: mean(&polarization),
+        energy_min: (!energy.is_empty())
+            .then(|| energy.iter().copied().fold(f64::INFINITY, f64::min)),
+        energy_mean: (!energy.is_empty()).then(|| mean(&energy)),
+    })
+}
+
+/// Rows whose output values differ between two truth tables.
+fn differing_rows(
+    modality: LogicModality,
+    a: &TruthTableData,
+    b: &TruthTableData,
+    output_columns: &[bool],
+) -> usize {
+    let rows = a.rows.len().max(b.rows.len());
+    (0..rows)
+        .filter(|&i| {
+            output_columns.iter().enumerate().any(|(c, out)| {
+                let value = |t: &TruthTableData| {
+                    modality.normalize(t.rows.get(i).and_then(|r| r.get(c).copied().flatten()))
+                };
+                *out && value(a) != value(b)
+            })
+        })
+        .count()
+}
+
+/// Simulates a design and reads its truth table (columns: the stored
+/// input/output cells); `Ok(None)` when cancelled.
+pub fn simulate_truth_table(
+    design: &QCADesign,
+    cell_clock_delays: &HashMap<String, usize>,
+    thresholds: TruthTableThresholds,
+    cancel: &AtomicBool,
+) -> Result<Option<(QCASimulationData, TruthTableData)>, String> {
+    let delays = resolve_cell_delays(design, cell_clock_delays)?;
+    let Some(simulation) = simulate(design, cancel, |_| {})? else {
+        return Ok(None);
+    };
+    let table = compute_truth_table(design, &simulation, &delays, thresholds);
+    Ok(Some((simulation, table)))
+}
+
+/// Labels of the stored input/output cells (the truth table columns) and
+/// whether each is an output.
+pub fn table_columns(design: &QCADesign) -> Vec<RobustnessColumn> {
+    stored_cells(design)
+        .into_iter()
+        .map(|(_, label, is_output)| RobustnessColumn { label, is_output })
+        .collect()
+}
+
+/// Simulates `design` again with other numerical settings and compares
+/// the outputs with `base` (the truth table of `design` itself). Returns
+/// `Ok(None)` when cancelled.
+pub fn check_numerical_sensitivity(
+    design: &QCADesign,
+    base: &TruthTableData,
+    sensitivity: &SensitivityConfig,
+    cell_clock_delays: &HashMap<String, usize>,
+    thresholds: TruthTableThresholds,
+    cancel: &AtomicBool,
+) -> Result<Option<SensitivityResult>, String> {
+    let output_columns: Vec<bool> = stored_cells(design)
+        .iter()
+        .map(|(_, _, out)| *out)
+        .collect();
+    let modality = design.logic_modality();
+    let delays = resolve_cell_delays(design, cell_clock_delays)?;
+    let order_target = SweepTarget::Model("update_order".into());
+    let substeps_target = SweepTarget::Model("time_substeps".into());
+    let mut variants: Vec<(String, Result<QCADesign, String>)> = Vec::new();
+    let own_order = get_parameter(design, &order_target).ok();
+    for &order in &sensitivity.update_orders {
+        if own_order.is_some_and(|o| o.round() as usize == order) {
+            continue;
+        }
+        let variant = if own_order.is_none() {
+            Err("the model has no cell update order".to_string())
+        } else {
+            create_variant(design, &[(&order_target, order as f64)])
+        };
+        variants.push((format!("update_order={}", order), variant));
+    }
+    if let Some(factor) = sensitivity.substep_factor.filter(|f| *f > 1) {
+        let (setting, variant) = match get_parameter(design, &substeps_target) {
+            Ok(substeps) => {
+                let refined = (substeps.round().max(1.0) as usize) * factor;
+                (
+                    format!("time_substeps={}", refined),
+                    create_variant(design, &[(&substeps_target, refined as f64)]),
+                )
+            }
+            Err(_) => (
+                format!("time_substeps x{}", factor),
+                Err("the model has no time sub-steps".to_string()),
+            ),
+        };
+        variants.push((setting, variant));
+    }
+    let mut checks = Vec::new();
+    for (setting, variant) in variants {
+        let check = match variant {
+            Err(error) => SensitivityCheck {
+                setting,
+                differing_rows: 0,
+                unconverged: 0,
+                error: Some(error),
+            },
+            Ok(variant) => {
+                let Some(simulation) = simulate(&variant, cancel, |_| {})? else {
+                    return Ok(None);
+                };
+                let unconverged = simulation
+                    .metadata
+                    .convergence
+                    .as_ref()
+                    .map_or(0, |c| c.unconverged_samples + c.unconverged_substeps);
+                let table = compute_truth_table(&variant, &simulation, &delays, thresholds);
+                SensitivityCheck {
+                    setting,
+                    differing_rows: differing_rows(modality, base, &table, &output_columns),
+                    unconverged,
+                    error: None,
+                }
+            }
+        };
+        checks.push(check);
+    }
+    let sensitive = checks.iter().any(|c| c.differing_rows > 0);
+    Ok(Some(SensitivityResult { checks, sensitive }))
 }
 
 fn run_job(
@@ -1186,6 +1706,11 @@ fn run_job(
         simulation_file: None,
         duration_ms: 0,
         unconverged_samples: 0,
+        unconverged_substeps: 0,
+        invalid: None,
+        modality_accuracy: BTreeMap::new(),
+        margins: None,
+        sensitivity: None,
     };
 
     let mut assignments = vec![(&context.x_target, job.x)];
@@ -1195,29 +1720,48 @@ fn run_job(
 
     let result = (|| -> Result<Option<()>, String> {
         let design = create_variant(&context.nominal, &assignments)?;
+        if let Some(clearance) = context.config.min_dot_clearance {
+            let geometry = check_dot_geometry(&design, clearance);
+            if let Some(reason) = geometry.summary() {
+                point.invalid = Some(reason);
+                return Ok(Some(()));
+            }
+        }
+        let (outputs, delays) = variant_cells(&design, &context.config.cell_clock_delays)?;
         let Some(simulation) = simulate(&design, cancel, on_progress)? else {
             return Ok(None);
         };
-        point.unconverged_samples = simulation
-            .metadata
-            .convergence
-            .as_ref()
-            .map_or(0, |c| c.unconverged_samples);
-        let table = compute_truth_table(
-            &design,
-            &simulation,
-            &context.delays,
-            context.config.thresholds,
-        );
-        let (accuracy, row_accuracy) = score_table_in(
-            context.nominal.logic_modality(),
-            context.config.expected_behavior,
-            &table,
-            context.reference.as_ref(),
-            &context.output_columns,
-        );
+        if let Some(convergence) = simulation.metadata.convergence.as_ref() {
+            point.unconverged_samples = convergence.unconverged_samples;
+            point.unconverged_substeps = convergence.unconverged_substeps;
+        }
+        let table = compute_truth_table(&design, &simulation, &delays, context.config.thresholds);
+        let modality = context.nominal.logic_modality();
+        let (accuracy, row_accuracy) = context.scorer.score(modality, &table);
         point.accuracy = Some(accuracy);
         point.row_accuracy = row_accuracy;
+        point.modality_accuracy = context.scorer.score_modalities(modality, &table);
+        point.margins = point_margins(
+            &design,
+            &simulation,
+            &outputs,
+            &delays,
+            context.config.thresholds,
+        );
+        if !context.config.sensitivity.is_empty() {
+            let Some(result) = check_numerical_sensitivity(
+                &design,
+                &table,
+                &context.config.sensitivity,
+                &context.config.cell_clock_delays,
+                context.config.thresholds,
+                cancel,
+            )?
+            else {
+                return Ok(None);
+            };
+            point.sensitivity = Some(result);
+        }
         point.truth_table = Some(table);
         if context.config.output_dir.is_some() {
             let (design_file, simulation_file) = write_variant_files(
@@ -1259,6 +1803,13 @@ fn validate_axis(nominal: &QCADesign, axis: &SweepAxis) -> Result<(SweepTarget, 
     // Applying the nominal value surfaces e.g. unknown labels before any
     // simulation is started.
     create_variant(nominal, &[(&target, nominal_value)])?;
+    if matches!(target, SweepTarget::DefectCell(_) | SweepTarget::DefectType) {
+        // Every value selects a cell or a kind of defect; check them all.
+        for value in &axis.values {
+            create_variant(nominal, &[(&target, *value)])
+                .map_err(|e| format!("{}: {}", axis.parameter, e))?;
+        }
+    }
     Ok((target, nominal_value))
 }
 
@@ -1271,6 +1822,7 @@ struct CheckedSweep {
     columns: Vec<RobustnessColumn>,
     output_columns: Vec<bool>,
     delays: HashMap<QCACellIndex, usize>,
+    fsm: Option<CompiledFsm>,
 }
 
 /// Everything a sweep checks before it simulates anything.
@@ -1310,6 +1862,30 @@ fn check_sweep(nominal: &QCADesign, config: &RobustnessConfig) -> Result<Checked
         return Err("Comparing against the nominal design needs at least one output cell".into());
     }
     let delays = resolve_cell_delays(nominal, &config.cell_clock_delays)?;
+    let fsm = match (config.expected_behavior, &config.fsm) {
+        (ExpectedBehavior::Fsm, Some(spec)) => {
+            let labels: Vec<String> = columns.iter().map(|c| c.label.clone()).collect();
+            Some(spec.compile(&labels, nominal.logic_modality())?)
+        }
+        (ExpectedBehavior::Fsm, None) => return Err(
+            "The expected behaviour 'fsm' needs a finite-state machine (fsm) in the configuration"
+                .into(),
+        ),
+        _ => None,
+    };
+    if let Some(clearance) = config.min_dot_clearance {
+        if !clearance.is_finite() {
+            return Err("The minimum dot clearance must be a number".into());
+        }
+    }
+    if let Some(factor) = config.sensitivity.substep_factor {
+        if factor == 0 {
+            return Err("The sub-step factor of the sensitivity check must be at least 1".into());
+        }
+    }
+    if let Some(order) = config.sensitivity.update_orders.iter().find(|o| **o > 3) {
+        return Err(format!("Unknown cell update order {} (0 to 3)", order));
+    }
     Ok(CheckedSweep {
         model_id,
         x_target,
@@ -1319,6 +1895,7 @@ fn check_sweep(nominal: &QCADesign, config: &RobustnessConfig) -> Result<Checked
         columns,
         output_columns,
         delays,
+        fsm,
     })
 }
 
@@ -1352,7 +1929,17 @@ pub fn run_sweep(
         columns,
         output_columns,
         delays,
+        fsm,
     } = check_sweep(&nominal, &config)?;
+    let defect_cells_info = if [Some(&x_target), y_target.as_ref()]
+        .iter()
+        .flatten()
+        .any(|t| matches!(t, SweepTarget::DefectCell(_)))
+    {
+        defect_cells(&nominal)
+    } else {
+        Vec::new()
+    };
 
     let num_points = config.num_points();
     if num_points > options.max_points {
@@ -1463,9 +2050,12 @@ pub fn run_sweep(
             nominal: clone_design(&nominal)?,
             x_target: x_target.clone(),
             y_target: y_target.clone(),
-            delays,
-            reference: reference.clone(),
-            output_columns,
+            scorer: Scorer {
+                behavior: config.expected_behavior,
+                reference: reference.clone(),
+                output_columns,
+                fsm,
+            },
             app_version: options.app_version.clone(),
         });
         let jobs = Arc::new(jobs);
@@ -1546,6 +2136,7 @@ pub fn run_sweep(
         points,
         cancelled,
         duration_ms: started.elapsed().as_millis() as u64,
+        defect_cells: defect_cells_info,
     })
 }
 
@@ -1590,6 +2181,12 @@ impl AxisInfo {
             Some(("geometry.cell_offset_y", label)) => {
                 (format!("Y offset of cell {}", label), Some("nm"))
             }
+            _ if p == "defects.cell" => ("Defective cell".into(), None),
+            _ if p == "defects.cell2" => ("Second missing cell".into(), None),
+            _ if p == "defects.kind" => ("Defect (0 missing, 1-4 stuck at A-D)".into(), None),
+            _ if p == "defects.displacement" => ("Random displacement".into(), Some("nm")),
+            _ if p == "defects.missing" => ("Probability of a missing cell".into(), None),
+            _ if p == "defects.seed" => ("Random sample".into(), None),
             _ => (
                 p.split_once('.')
                     .map_or(p, |(_, name)| name)
@@ -1654,6 +2251,9 @@ pub struct RobustnessRun {
     pub slices: Vec<RunSliceInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_files: Option<Vec<String>>,
+    /// The cells `defects.cell` selects (sweeps over it).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub defect_cells: Vec<DefectCellInfo>,
 }
 
 impl RobustnessRun {
@@ -1682,6 +2282,7 @@ impl RobustnessRun {
             slices: Vec::new(),
             source_files: None,
             config: Some(result.config),
+            defect_cells: result.defect_cells,
         }
     }
 
@@ -1709,6 +2310,94 @@ impl RobustnessRun {
             .filter(|key| !present.contains(key))
             .collect()
     }
+}
+
+/// How critical one cell is: the result of a defect enumeration (a sweep
+/// over `defects.cell`, optionally with `defects.kind` or `defects.cell2`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct CellCriticality {
+    pub cell: DefectCellInfo,
+    /// Defects of the cell that were simulated.
+    pub defects: usize,
+    /// Of them, the defects after which the circuit is not fully correct.
+    pub failing: usize,
+    /// `failing / defects`.
+    pub criticality: f64,
+    /// Mean accuracy over the cell's defects.
+    pub mean_accuracy: f64,
+    /// The failing defects, e.g. `stuck at A` or `missing with cell 4`.
+    pub failing_defects: Vec<String>,
+}
+
+/// Per-cell criticality of a defect enumeration run.
+pub fn cell_criticality(run: &RobustnessRun) -> Result<Vec<CellCriticality>, String> {
+    let on_x = run.x.parameter == "defects.cell";
+    let on_y = run
+        .y
+        .as_ref()
+        .is_some_and(|y| y.parameter == "defects.cell");
+    if !on_x && !on_y {
+        return Err("The run is not a sweep over defects.cell".into());
+    }
+    if run.defect_cells.is_empty() {
+        return Err("The run file does not list the defect cells (made before QCASim 1.5?)".into());
+    }
+    let other = if on_x { run.y.as_ref() } else { Some(&run.x) };
+    let mut result: Vec<CellCriticality> = run
+        .defect_cells
+        .iter()
+        .map(|cell| CellCriticality {
+            cell: cell.clone(),
+            defects: 0,
+            failing: 0,
+            criticality: 0.0,
+            mean_accuracy: 0.0,
+            failing_defects: Vec::new(),
+        })
+        .collect();
+    for point in &run.points {
+        let (cell_value, other_value) = if on_x {
+            (point.x, point.y)
+        } else {
+            (point.y.unwrap_or(-1.0), Some(point.x))
+        };
+        if cell_value < -0.5 {
+            continue;
+        }
+        let Some(entry) = result.get_mut(cell_value.round() as usize) else {
+            continue;
+        };
+        let Some(accuracy) = point.accuracy else {
+            continue;
+        };
+        let defect = match (other.map(|a| a.parameter.as_str()), other_value) {
+            (Some("defects.kind"), Some(kind)) => DEFECT_TYPE_NAMES
+                .get(kind.round() as usize)
+                .unwrap_or(&"?")
+                .to_string(),
+            (Some("defects.cell2"), Some(second)) if second >= -0.5 => {
+                format!("missing with cell {}", second.round() as i64)
+            }
+            (Some(parameter), Some(value)) => format!("missing, {}={}", parameter, value),
+            _ => "missing".to_string(),
+        };
+        entry.defects += 1;
+        entry.mean_accuracy += accuracy;
+        if !point.is_correct() {
+            entry.failing += 1;
+            entry.failing_defects.push(defect);
+        }
+    }
+    for entry in &mut result {
+        if entry.defects > 0 {
+            entry.mean_accuracy /= entry.defects as f64;
+            entry.criticality = entry.failing as f64 / entry.defects as f64;
+        } else {
+            entry.mean_accuracy = f64::NAN;
+            entry.criticality = f64::NAN;
+        }
+    }
+    Ok(result)
 }
 
 /// Summary of a merge.
@@ -2205,9 +2894,12 @@ mod tests {
             x_target: config.x_axis.parameter.parse().unwrap(),
             y_target: Some(config.y_axis.as_ref().unwrap().parameter.parse().unwrap()),
             nominal: design,
-            delays: HashMap::new(),
-            reference: None,
-            output_columns: vec![],
+            scorer: Scorer {
+                behavior: ExpectedBehavior::Wire,
+                reference: None,
+                output_columns: vec![false, true],
+                fsm: None,
+            },
             app_version: "test".into(),
             config,
         };
@@ -2393,6 +3085,163 @@ mod tests {
             let accuracy = sweep_point_accuracy(&design, &[(&target, order)]);
             assert_eq!(accuracy, 1.0, "update order {}", order);
         }
+    }
+
+    #[test]
+    fn overlapping_dots_make_a_point_invalid() {
+        // Radius 10 nm: the eight dots of a cell overlap.
+        let result = run_line(line_sweep_config(None), vec![]);
+        for point in &result.points {
+            if point.y == Some(10.0) {
+                assert!(
+                    point.invalid.as_deref().unwrap().contains("overlap"),
+                    "{:?}",
+                    point
+                );
+                assert!(point.accuracy.is_none() && point.truth_table.is_none());
+            } else {
+                assert!(point.invalid.is_none() && point.accuracy.is_some());
+            }
+        }
+        let mut config = line_sweep_config(None);
+        config.min_dot_clearance = None;
+        let unchecked = run_line(config, vec![]);
+        assert!(unchecked
+            .points
+            .iter()
+            .all(|p| p.invalid.is_none() && p.accuracy.is_some()));
+    }
+
+    #[test]
+    fn modalities_are_scored_from_one_table() {
+        let scorer = Scorer {
+            behavior: ExpectedBehavior::Wire,
+            reference: None,
+            output_columns: vec![false, true],
+            fsm: None,
+        };
+        let table = TruthTableData {
+            rows: vec![row("AA"), row("BB"), row("CC"), row("DC")],
+        };
+        let scores = scorer.score_modalities(LogicModality::Quaternary, &table);
+        assert_eq!(scores[&LogicModality::Quaternary], 0.75);
+        assert_eq!(scores[&LogicModality::Ternary], 1.0);
+        assert_eq!(scores[&LogicModality::Binary], 1.0);
+        // A binary design is scored in binary logic only.
+        let binary = TruthTableData {
+            rows: vec![row("AA"), row("BA")],
+        };
+        let scores = scorer.score_modalities(LogicModality::Binary, &binary);
+        assert_eq!(scores.len(), 1);
+        assert_eq!(scores[&LogicModality::Binary], 0.5);
+        // Sequential behaviours need the whole sequence in the modality.
+        let flipflop = Scorer {
+            behavior: ExpectedBehavior::TernaryFlipflop,
+            ..scorer
+        };
+        let table = TruthTableData {
+            rows: vec![row("AAA"), row("BBB"), row("CBC")],
+        };
+        let scores = flipflop.score_modalities(LogicModality::Ternary, &table);
+        assert_eq!(
+            scores.keys().copied().collect::<Vec<_>>(),
+            vec![LogicModality::Ternary]
+        );
+    }
+
+    fn line_with_normal_cell() -> (Value, QCADesign) {
+        let mut raw = load_example_raw("line.qcd");
+        // O2 becomes a normal cell, the only candidate of defects.cell.
+        raw["layers"][0]["cells"][2]["typ"] = serde_json::json!(0);
+        let design = serde_json::from_value(raw.clone()).unwrap();
+        (raw, design)
+    }
+
+    #[test]
+    fn single_cell_defects_are_enumerated() {
+        let (raw, design) = line_with_normal_cell();
+        assert_eq!(defect_cells(&design).len(), 1);
+        let config: RobustnessConfig = serde_json::from_value(serde_json::json!({
+            "x_axis": { "parameter": "defects.cell", "values": [-1.0, 0.0] },
+            "y_axis": { "parameter": "defects.kind", "values": [0.0, 1.0, 2.0, 3.0] },
+            "expected_behavior": "wire",
+            "thresholds": { "clock": 0.05, "logical": 0.05, "value": 0.8 },
+            "max_threads": 2,
+        }))
+        .unwrap();
+        let result = run_sweep(
+            &NoObserver,
+            raw,
+            design,
+            config,
+            Arc::new(AtomicBool::new(false)),
+            SweepOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(result.defect_cells.len(), 1);
+        for point in &result.points {
+            assert!(point.error.is_none(), "{:?}", point.error);
+            if point.ix == 0 {
+                // No defect: every kind gives the nominal wire.
+                assert_eq!(point.accuracy, Some(1.0));
+            } else if point.iy > 0 {
+                // A stuck cell forces its value on O3 and O4. (Without O2
+                // the signal still crosses the 120 nm gap.)
+                assert!(point.accuracy.unwrap() < 1.0, "{:?}", point);
+            }
+        }
+        let run = RobustnessRun::from_result("defects", result);
+        assert_eq!(run.x.name, "Defective cell");
+        let criticality = cell_criticality(&run).unwrap();
+        assert_eq!(criticality.len(), 1);
+        assert_eq!(criticality[0].defects, 4);
+        assert!(criticality[0].failing >= 3);
+        assert!(criticality[0]
+            .failing_defects
+            .contains(&"stuck at A".to_string()));
+        assert_eq!(run.defect_cells[0].label.as_deref(), Some("O2"));
+        // Out-of-range cells are refused before anything is simulated.
+        let (_, design) = line_with_normal_cell();
+        let bad: RobustnessConfig = serde_json::from_value(serde_json::json!({
+            "x_axis": { "parameter": "defects.cell", "values": [0.0, 1.0] },
+            "expected_behavior": "wire",
+            "thresholds": { "clock": 0.05, "logical": 0.05, "value": 0.8 },
+        }))
+        .unwrap();
+        assert!(validate_config(&design, &bad)
+            .unwrap_err()
+            .contains("1 normal cells"));
+    }
+
+    #[test]
+    fn numerical_sensitivity_of_a_wire_is_none() {
+        let mut config = line_sweep_config(None);
+        config.x_axis.values = vec![60.0];
+        config.y_axis.as_mut().unwrap().values = vec![14.0];
+        config.sensitivity = SensitivityConfig {
+            update_orders: vec![0, 1, 3],
+            substep_factor: Some(2),
+        };
+        let result = run_line(config, vec![]);
+        let sensitivity = result.points[0].sensitivity.as_ref().unwrap();
+        // The own order (0) is skipped.
+        let settings: Vec<&str> = sensitivity
+            .checks
+            .iter()
+            .map(|c| c.setting.as_str())
+            .collect();
+        assert_eq!(
+            settings,
+            vec!["update_order=1", "update_order=3", "time_substeps=2"]
+        );
+        assert!(!sensitivity.sensitive, "{:?}", sensitivity);
+        let margins = result.points[0].margins.as_ref().unwrap();
+        assert!(margins.polarization_min > 0.0);
+        assert!(margins.energy_min.unwrap() > 0.0);
+        assert_eq!(
+            result.points[0].modality_accuracy[&LogicModality::Ternary],
+            1.0
+        );
     }
 
     #[test]

@@ -15,9 +15,11 @@
 //! * clock phase shifts that are not a multiple of 90 degrees;
 //! * designs without inputs or outputs, inputs and outputs without labels
 //!   or with duplicate labels;
-//! * an inconsistent logic modality.
+//! * an inconsistent logic modality;
+//! * overlapping quantum dots (see [`crate::design::geometry`]).
 
 use crate::design::file::QCADesign;
+use crate::design::geometry::{check_dot_geometry, DotConflictKind, DEFAULT_MIN_DOT_CLEARANCE};
 use crate::objects::cell::{CellType, QCACellIndex};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -248,6 +250,30 @@ pub fn check_design(design: &QCADesign) -> Vec<DesignIssue> {
                 indices,
             ));
         }
+    }
+
+    // Dots that overlap (within a cell, or between cells that do not overlap
+    // as a whole, which is reported above).
+    let geometry = check_dot_geometry(design, DEFAULT_MIN_DOT_CLEARANCE);
+    for conflict in &geometry.conflicts {
+        if conflict.kind == DotConflictKind::InterCell
+            && issues.iter().any(|i| {
+                i.code == "overlap"
+                    && i.cells.contains(&conflict.cell_a)
+                    && i.cells.contains(&conflict.cell_b)
+            })
+        {
+            continue;
+        }
+        let mut cells = vec![conflict.cell_a.clone()];
+        if conflict.kind == DotConflictKind::InterCell {
+            cells.push(conflict.cell_b.clone());
+        }
+        let mut message = conflict.to_string();
+        if let Some(first) = message.get_mut(0..1) {
+            first.make_ascii_uppercase();
+        }
+        issues.push(issue(IssueSeverity::Error, "dot_overlap", message, cells));
     }
 
     issues.sort_by_key(|i| i.severity);

@@ -3,7 +3,9 @@ use crate::objects::cell::{dot_probability_distribution_to_polarization, CellTyp
 use crate::objects::generator::Generator;
 use crate::objects::layer::QCALayer;
 use crate::simulation::clock_generator::{ClockConfig, ClockGenerator};
-use crate::simulation::file::{QCACellData, QCAConvergenceReport, QCASimulationData};
+use crate::simulation::file::{
+    QCACellData, QCACellStateMargins, QCAConvergenceReport, QCASimulationData,
+};
 use crate::simulation::input_generator::{CellInputConfig, CellInputGenerator};
 use crate::simulation::model::{SimulationModelTrait, UpdateOrder};
 use chrono::Local;
@@ -132,6 +134,13 @@ fn run_simulation_internal(
         ..Default::default()
     };
     let mut previous_clock: Option<[f64; 4]> = None;
+    // State energy margins of the stored cells (models that report them).
+    let mut state_margins: Vec<Vec<f64>> = simulation_data
+        .cells_data
+        .iter()
+        .map(|_| Vec::with_capacity(num_samples))
+        .collect();
+    let mut has_state_margins = false;
     for i in 0..num_samples {
         if check_cancelled(cancel_rx) {
             debug!("Simulation canceled");
@@ -167,7 +176,13 @@ fn run_simulation_internal(
             _ => vec![],
         };
         previous_clock = Some(clock_states);
-        for substep_clock in substep_clocks.iter().chain(std::iter::once(&clock_states)) {
+        let num_steps = substep_clocks.len() + 1;
+        for (step, substep_clock) in substep_clocks
+            .iter()
+            .chain(std::iter::once(&clock_states))
+            .enumerate()
+        {
+            let is_final_step = step + 1 == num_steps;
             let mut stable = false;
             let mut j = 0;
             while !stable && j < model_settings.get_max_iterations() {
@@ -205,9 +220,21 @@ fn run_simulation_internal(
 
             convergence.total_iterations += j;
             convergence.most_iterations = convergence.most_iterations.max(j);
-            if substep_clock != &clock_states {
-                // A sub-step: only the final step of the sample is checked
-                // and recorded.
+            if !is_final_step {
+                // An intermediate sub-step: not recorded, but a sub-step that
+                // did not converge makes the continuation (and so the
+                // recorded sample) unreliable.
+                if !stable {
+                    if convergence.unconverged_substeps == 0 {
+                        warn!(
+                            "A sub-step of sample {} did not converge within {} iterations",
+                            i,
+                            model_settings.get_max_iterations()
+                        );
+                        convergence.first_unconverged_substep_sample = Some(i);
+                    }
+                    convergence.unconverged_substeps += 1;
+                }
                 continue;
             }
             if !stable {
@@ -231,6 +258,11 @@ fn run_simulation_internal(
                 clock_data.push(clock_states[i]);
             });
 
+        for (cell_data, margins) in simulation_data.cells_data.iter().zip(&mut state_margins) {
+            let margin = sim_model.get_state_energy_margin(&cell_data.index);
+            has_state_margins |= margin.is_some();
+            margins.push(margin.unwrap_or(f64::NAN));
+        }
         simulation_data.cells_data.iter_mut().for_each(|cell_data| {
             let distribution = sim_model.get_states(&cell_data.index);
             let polarization = dot_probability_distribution_to_polarization(&distribution);
@@ -242,6 +274,19 @@ fn run_simulation_internal(
     }
     send_progress(SimulationProgress::Deinitializng, &progress_tx);
     simulation_data.energy = sim_model.get_energy_report();
+    if has_state_margins {
+        simulation_data.state_energy_margins = Some(
+            simulation_data
+                .cells_data
+                .iter()
+                .zip(state_margins)
+                .map(|(cell_data, margins)| QCACellStateMargins {
+                    index: cell_data.index.clone(),
+                    margins,
+                })
+                .collect(),
+        );
+    }
     convergence.warnings = sim_model.get_warnings();
     simulation_data.metadata.convergence = Some(convergence);
     simulation_data.metadata.duration = Local::now() - simulation_data.metadata.start_time;

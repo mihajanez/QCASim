@@ -8,10 +8,11 @@
 use clap::builder::PathBufValueParser;
 use clap::{value_parser, Arg, ArgAction, ArgMatches, Command};
 use qca_core::analysis::robustness::{
-    merge_runs, run_sweep, slice_sizes, RobustnessConfig, RobustnessProgress, RobustnessRun,
-    RunSliceInfo, SweepObserver, SweepOptions, SweepPoint, SweepSlice,
+    cell_criticality, merge_runs, run_sweep, slice_sizes, RobustnessConfig, RobustnessProgress,
+    RobustnessRun, RunSliceInfo, SweepObserver, SweepOptions, SweepPoint, SweepSlice,
 };
 use qca_core::design::file::QCADesign;
+use qca_core::objects::modality::LogicModality;
 use serde_json::{json, Value};
 use std::error::Error;
 use std::fs::{self, File, OpenOptions};
@@ -159,6 +160,27 @@ pub fn get_robustness_subcommand() -> Command {
                 ),
         )
         .subcommand(
+            Command::new("points")
+                .about("Print one tab-separated line per point: coordinates, accuracy in every logic modality, validity, numerical sensitivity and margins (for tables and figures)")
+                .arg(
+                    Arg::new("inputs")
+                        .help("Run files")
+                        .value_parser(PathBufValueParser::default())
+                        .num_args(1..)
+                        .required(true),
+                ),
+        )
+        .subcommand(
+            Command::new("criticality")
+                .about("Per-cell criticality of a defect enumeration (a sweep over defects.cell): for every cell, the defects that break the circuit and the mean accuracy with them")
+                .arg(
+                    Arg::new("input")
+                        .help("Run file of a sweep over defects.cell (and defects.kind)")
+                        .value_parser(PathBufValueParser::default())
+                        .required(true),
+                ),
+        )
+        .subcommand(
             Command::new("plan")
                 .about("Validate a design and sweep configuration and print the size of the sweep")
                 .arg(design)
@@ -185,6 +207,8 @@ pub fn run_robustness(matches: &ArgMatches) -> Result<(), Box<dyn Error>> {
         Some(("merge", m)) => merge(m),
         Some(("plan", m)) => plan(m),
         Some(("summary", m)) => summary(m),
+        Some(("points", m)) => points(m),
+        Some(("criticality", m)) => criticality(m),
         _ => Err("Invalid robustness command".into()),
     }
 }
@@ -257,6 +281,17 @@ fn read_config(path: &Path) -> Result<RobustnessConfig, Box<dyn Error>> {
     }
     if value.get("thresholds").is_none() {
         value["thresholds"] = json!({"clock": 0.05, "logical": 0.05, "value": 0.8});
+    }
+    // "fsm": a built-in name or a file next to the configuration.
+    if let Some(name) = value.get("fsm").and_then(Value::as_str).map(str::to_string) {
+        let spec = match qca_core::analysis::fsm::builtin_spec(&name) {
+            Some(spec) => spec,
+            None => {
+                let file = path.parent().unwrap_or(Path::new(".")).join(&name);
+                crate::verify::load_fsm(file.to_str().unwrap_or(&name))?
+            }
+        };
+        value["fsm"] = serde_json::to_value(spec)?;
     }
     Ok(serde_json::from_value(value)
         .map_err(|e| format!("Invalid sweep configuration {}: {}", path.display(), e))?)
@@ -689,8 +724,7 @@ fn summary_per_x(m: &ArgMatches) -> Result<(), Box<dyn Error>> {
         println!("name\tx\tpoints\tfully_correct\tyield\tyield_low\tyield_high\tmean_accuracy\tunconverged_points");
     }
     for file in m.get_many::<PathBuf>("inputs").unwrap() {
-        let run = RobustnessRun::from_json(&fs::read_to_string(file)?)
-            .map_err(|e| format!("{}: {}", file.display(), e))?;
+        let run = read_run(file)?;
         let mut by_x: std::collections::BTreeMap<
             usize,
             Vec<&qca_core::analysis::robustness::SweepPoint>,
@@ -725,16 +759,15 @@ fn summary(m: &ArgMatches) -> Result<(), Box<dyn Error>> {
     }
     if m.get_flag("header") {
         println!(
-            "name\tpoints\tgrid\tmissing\terrors\tfully_correct\tmean_accuracy\tmin_accuracy\tsimulation_core_hours\twall_s\tslices\tfile"
+            "name\tpoints\tgrid\tmissing\terrors\tfully_correct\tmean_accuracy\tmin_accuracy\tsimulation_core_hours\twall_s\tslices\tfile\tinvalid\tunconverged\tsensitive\tcorrect_binary\tcorrect_ternary\tcorrect_quaternary\tmin_polarization_margin\tmin_energy_margin_meV"
         );
     }
     for file in m.get_many::<PathBuf>("inputs").unwrap() {
-        let run = RobustnessRun::from_json(&fs::read_to_string(file)?)
-            .map_err(|e| format!("{}: {}", file.display(), e))?;
+        let run = read_run(file)?;
         let accuracies: Vec<f64> = run.points.iter().filter_map(|p| p.accuracy).collect();
         let mean = accuracies.iter().sum::<f64>() / accuracies.len().max(1) as f64;
         let min = accuracies.iter().copied().fold(f64::INFINITY, f64::min);
-        println!(
+        print!(
             "{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.3}\t{:.1}\t{}\t{}",
             run.name,
             run.points.len(),
@@ -751,6 +784,133 @@ fn summary(m: &ArgMatches) -> Result<(), Box<dyn Error>> {
             run.duration_ms as f64 / 1000.0,
             run.slices.len().max(1),
             file.display()
+        );
+        // Columns added in 1.5 follow, so that scripts reading the first
+        // columns keep working.
+        let correct_in = |m: LogicModality| {
+            let scored: Vec<f64> = run
+                .points
+                .iter()
+                .filter_map(|p| p.modality_accuracy.get(&m).copied())
+                .collect();
+            if scored.is_empty() {
+                "-".to_string()
+            } else {
+                scored
+                    .iter()
+                    .filter(|a| **a >= 1.0 - 1e-9)
+                    .count()
+                    .to_string()
+            }
+        };
+        let min_of = |values: Vec<f64>| {
+            values
+                .into_iter()
+                .reduce(f64::min)
+                .map_or("-".to_string(), |v| format!("{:.4}", v))
+        };
+        print!(
+            "\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            run.points.iter().filter(|p| p.invalid.is_some()).count(),
+            run.points
+                .iter()
+                .filter(|p| p.unconverged_samples + p.unconverged_substeps > 0)
+                .count(),
+            run.points
+                .iter()
+                .filter(|p| p.sensitivity.as_ref().is_some_and(|s| s.sensitive))
+                .count(),
+            correct_in(LogicModality::Binary),
+            correct_in(LogicModality::Ternary),
+            correct_in(LogicModality::Quaternary),
+            min_of(
+                run.points
+                    .iter()
+                    .filter_map(|p| p.margins.as_ref())
+                    .map(|m| m.polarization_min)
+                    .collect()
+            ),
+            min_of(
+                run.points
+                    .iter()
+                    .filter_map(|p| p.margins.as_ref()?.energy_min)
+                    .collect()
+            ),
+        );
+        println!();
+    }
+    Ok(())
+}
+
+fn read_run(file: &Path) -> Result<RobustnessRun, Box<dyn Error>> {
+    let text = fs::read_to_string(file)
+        .map_err(|e| format!("Could not read {}: {}", file.display(), e))?;
+    Ok(RobustnessRun::from_json(&text).map_err(|e| format!("{}: {}", file.display(), e))?)
+}
+
+fn points(m: &ArgMatches) -> Result<(), Box<dyn Error>> {
+    println!(
+        "name\tix\tiy\tx\ty\taccuracy\tcorrect\tbinary\tternary\tquaternary\tinvalid\terror\tunconverged_samples\tunconverged_substeps\tsensitive\tsensitivity\tpolarization_min\tpolarization_mean\tenergy_min_meV\tenergy_mean_meV\tduration_ms"
+    );
+    let opt = |v: Option<f64>| v.map_or(String::new(), |v| format!("{}", v));
+    for file in m.get_many::<PathBuf>("inputs").unwrap() {
+        let run = read_run(file)?;
+        for p in &run.points {
+            let margins = p.margins.as_ref();
+            println!(
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                run.name,
+                p.ix,
+                p.iy,
+                p.x,
+                opt(p.y),
+                opt(p.accuracy),
+                p.is_correct() as u8,
+                opt(p.modality_accuracy.get(&LogicModality::Binary).copied()),
+                opt(p.modality_accuracy.get(&LogicModality::Ternary).copied()),
+                opt(p.modality_accuracy.get(&LogicModality::Quaternary).copied()),
+                p.invalid.as_deref().unwrap_or("").replace('\t', " "),
+                p.error.as_deref().unwrap_or("").replace('\t', " "),
+                p.unconverged_samples,
+                p.unconverged_substeps,
+                p.sensitivity.as_ref().map_or(String::new(), |s| (s.sensitive as u8).to_string()),
+                p.sensitivity.as_ref().map_or(String::new(), |s| s
+                    .checks
+                    .iter()
+                    .map(|c| format!("{}:{}", c.setting, c.differing_rows))
+                    .collect::<Vec<_>>()
+                    .join(",")),
+                opt(margins.map(|m| m.polarization_min)),
+                opt(margins.map(|m| m.polarization_mean)),
+                opt(margins.and_then(|m| m.energy_min)),
+                opt(margins.and_then(|m| m.energy_mean)),
+                p.duration_ms
+            );
+        }
+    }
+    Ok(())
+}
+
+fn criticality(m: &ArgMatches) -> Result<(), Box<dyn Error>> {
+    let file = m.get_one::<PathBuf>("input").unwrap();
+    let run = read_run(file)?;
+    let report = cell_criticality(&run)?;
+    println!(
+        "ordinal\tcell\tlabel\tx\ty\tdefects\tfailing\tcriticality\tmean_accuracy\tfailing_defects"
+    );
+    for c in &report {
+        println!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{}",
+            c.cell.ordinal,
+            c.cell.index,
+            c.cell.label.as_deref().unwrap_or(""),
+            c.cell.position[0],
+            c.cell.position[1],
+            c.defects,
+            c.failing,
+            c.criticality,
+            c.mean_accuracy,
+            c.failing_defects.join(",")
         );
     }
     Ok(())

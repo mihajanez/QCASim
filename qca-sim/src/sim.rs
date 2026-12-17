@@ -102,11 +102,16 @@ pub fn run_sim(matches: &ArgMatches) -> Result<(), Box<dyn Error>> {
 
     if let Some(convergence) = &simulation_data.metadata.convergence {
         let samples = simulation_data.metadata.num_samples.max(1);
+        let substeps = qca_core::simulation::models::prepare_simulation(&qca_design)
+            .map(|(model, _)| model.get_model_settings().get_time_substeps().max(1))
+            .unwrap_or(1);
         println!(
-            "Iterations per sample: {:.2} on average, at most {} (limit {})",
-            convergence.total_iterations as f64 / samples as f64,
+            "Iterations per relaxation step: {:.2} on average, at most {} (limit {}; {} step{} per sample)",
+            convergence.total_iterations as f64 / (samples * substeps) as f64,
             convergence.most_iterations,
-            convergence.max_iterations
+            convergence.max_iterations,
+            substeps,
+            if substeps == 1 { "" } else { "s" }
         );
         if convergence.unconverged_samples > 0 {
             println!(
@@ -114,6 +119,13 @@ pub fn run_sim(matches: &ArgMatches) -> Result<(), Box<dyn Error>> {
                 convergence.unconverged_samples,
                 samples,
                 convergence.first_unconverged_sample.unwrap_or(0)
+            );
+        }
+        if convergence.unconverged_substeps > 0 {
+            println!(
+                "Warning: {} intermediate sub-steps did not converge (first in sample {}); the continuation between samples, and so the recorded states, may be unreliable",
+                convergence.unconverged_substeps,
+                convergence.first_unconverged_substep_sample.unwrap_or(0)
             );
         }
         for warning in &convergence.warnings {
